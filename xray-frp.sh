@@ -13,8 +13,8 @@ declare -A COUNTRY_MAP=(
 ["AT"]="奥地利" ["BE"]="比利时" ["IE"]="爱尔兰" ["PL"]="波兰" ["NZ"]="新西兰" ["MX"]="墨西哥"
 ["ID"]="印度尼西亚" ["TH"]="泰国" ["VN"]="越南" ["MY"]="马来西亚" ["PH"]="菲律宾"
 )
-FRP_VERSION="v0.66.0"
-XRAY_VERSION="v25.9.11"
+FRP_VERSION="v0.72.0"
+XRAY_VERSION="v26.11.9"
 FRPS_PORT="7006"
 SILENT_MODE=true
 SNI="dash.cloudflare.com"
@@ -79,6 +79,7 @@ sed -i '/net.core.wmem_max/d' /etc/sysctl.conf
 sed -i '/net.ipv4.tcp_rmem/d' /etc/sysctl.conf
 sed -i '/net.ipv4.tcp_wmem/d' /etc/sysctl.conf
 sed -i '/net.ipv4.tcp_mtu_probing/d' /etc/sysctl.conf
+sed -i '/net.mptcp.enabled/d' /etc/sysctl.conf
 cat <<EOF >> /etc/sysctl.conf
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
@@ -91,6 +92,7 @@ net.core.wmem_max = 67108864
 net.ipv4.tcp_rmem = 4096 87380 67108864
 net.ipv4.tcp_wmem = 4096 65536 67108864
 net.ipv4.tcp_mtu_probing = 1
+net.mptcp.enabled = 0
 EOF
 sysctl -p >/dev/null 2>&1
 }
@@ -219,8 +221,7 @@ cat > /usr/local/etc/xray/config.json <<EOF
           ],
           "privateKey": "$PRIVATE_KEY",
           "shortIds": [
-            "$SHORTID",
-            ""
+            "$SHORTID"
           ]
         },
         "sockopt": {
@@ -379,7 +380,7 @@ fi
 NEW_SHORTID=$(echo "$NEW_SHORTID" | tr 'A-F' 'a-f')
 fi
 if command -v jq >/dev/null 2>&1; then
-jq --arg sid "$NEW_SHORTID" '.inbounds[0].streamSettings.realitySettings.shortIds = [$sid, ""]' /usr/local/etc/xray/config.json > /usr/local/etc/xray/config.json.tmp && mv /usr/local/etc/xray/config.json.tmp /usr/local/etc/xray/config.json
+jq --arg sid "$NEW_SHORTID" '.inbounds[0].streamSettings.realitySettings.shortIds = [$sid]' /usr/local/etc/xray/config.json > /usr/local/etc/xray/config.json.tmp && mv /usr/local/etc/xray/config.json.tmp /usr/local/etc/xray/config.json
 else
 if grep -q '"shortIds"[^[]*\[ *"[^"]*"' /usr/local/etc/xray/config.json; then
 sed -i 's/\("shortIds"[^[]*\[ *"\)[^"]*/\1'"$NEW_SHORTID"'/' /usr/local/etc/xray/config.json
