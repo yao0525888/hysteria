@@ -32,7 +32,7 @@ ufw allow 443/tcp
 ufw allow 443/udp
 ufw allow 8443/tcp
 ufw allow 8443/udp
-ufw allow 33333/tcp
+ufw allow 33322/tcp
 ufw allow from $PUBLIC_IP to any port 7001:7006 proto tcp
 ufw allow 31400:31410/tcp
 ufw allow 32000:33000/tcp
