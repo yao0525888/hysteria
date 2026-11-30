@@ -56,20 +56,25 @@ if command -v apt-get >/dev/null 2>&1; then
 apt-get update -y >/dev/null 2>&1
 command -v unzip >/dev/null 2>&1 || apt-get install -y unzip >/dev/null 2>&1
 command -v wget >/dev/null 2>&1 || apt-get install -y wget >/dev/null 2>&1
+command -v curl >/dev/null 2>&1 || apt-get install -y curl >/dev/null 2>&1
 elif command -v dnf >/dev/null 2>&1; then
 command -v unzip >/dev/null 2>&1 || dnf install -y unzip >/dev/null 2>&1
 command -v wget >/dev/null 2>&1 || dnf install -y wget >/dev/null 2>&1
+command -v curl >/dev/null 2>&1 || dnf install -y curl >/dev/null 2>&1
 elif command -v yum >/dev/null 2>&1; then
 command -v unzip >/dev/null 2>&1 || yum install -y unzip >/dev/null 2>&1
 command -v wget >/dev/null 2>&1 || yum install -y wget >/dev/null 2>&1
+command -v curl >/dev/null 2>&1 || yum install -y curl >/dev/null 2>&1
 elif command -v pacman >/dev/null 2>&1; then
 command -v unzip >/dev/null 2>&1 || pacman -S --noconfirm unzip >/dev/null 2>&1
 command -v wget >/dev/null 2>&1 || pacman -S --noconfirm wget >/dev/null 2>&1
+command -v curl >/dev/null 2>&1 || pacman -S --noconfirm curl >/dev/null 2>&1
 else
 exit 1
 fi
 }
 tune_system() {
+[ ! -f /etc/sysctl.conf ] && touch /etc/sysctl.conf
 sed -i '/net.ipv6.conf/d' /etc/sysctl.conf
 sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf
 sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf
@@ -185,7 +190,8 @@ FLOW="xtls-rprx-vision"
 [ -z "$FP" ] && FP="chrome"
 DOMAIN=$(curl -s ifconfig.me)
 COUNTRY_CODE=$(curl -s "https://ipinfo.io/$DOMAIN/country")
-REGION=${COUNTRY_MAP[$COUNTRY_CODE]}
+REGION=""
+[ -n "$COUNTRY_CODE" ] && REGION="${COUNTRY_MAP[$COUNTRY_CODE]}"
 [ -z "$REGION" ] && REGION="$COUNTRY_CODE"
 mkdir -p /usr/local/etc/xray >/dev/null 2>&1
 cat > /usr/local/etc/xray/config.json <<EOF
@@ -473,7 +479,8 @@ fi
 PUBLIC_KEY="n5cQsnGAxadThor3_U5fIFafC24rA0-OrA3vQj06onU"
 DOMAIN=$(curl -s ifconfig.me)
 REGION="$(curl -s "https://ipinfo.io/$DOMAIN/country")"
-REGION_CN=${COUNTRY_MAP[$REGION]}
+REGION_CN=""
+[ -n "$REGION" ] && REGION_CN="${COUNTRY_MAP[$REGION]}"
 [ -z "$REGION_CN" ] && REGION_CN="$REGION"
 [ -z "$FP" ] && FP="chrome"
 LINK="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=$SHORTID&type=$NET#$REGION_CN"
