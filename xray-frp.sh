@@ -181,6 +181,7 @@ mv xray /usr/local/bin/ >/dev/null 2>&1
 mv geoip.dat geosite.dat /usr/local/bin/ >/dev/null 2>&1
 rm -f xray.zip LICENSE README.md >/dev/null 2>&1
 SHORTID="abcdef12"
+SHORTID2="abcdef22"
 UUID="9e264d67-fe47-4d2f-b55e-631a12e46a30"
 PRIVATE_KEY="SBznh0LAR5I-Xo2XDMAJrCC_UoS1Wb7gjycfKTFyZmA"
 PUBLIC_KEY="n5cQsnGAxadThor3_U5fIFafC24rA0-OrA3vQj06onU"
@@ -225,7 +226,8 @@ cat > /usr/local/etc/xray/config.json <<EOF
           ],
           "privateKey": "$PRIVATE_KEY",
           "shortIds": [
-            "$SHORTID"
+            "$SHORTID",
+            "$SHORTID2"
           ]
         },
         "sockopt": {
@@ -279,7 +281,9 @@ echo -e "FRPS 密码: $FRPS_TOKEN"
 echo -e "TCP端口: 7006"
 echo -e "\n${YELLOW}>>> Xray Reality 分享链接：${NC}"
 LINK="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=$SHORTID&type=tcp#$REGION"
-echo -e "${GREEN}$LINK${NC}\n"
+LINK2="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=$SHORTID2&type=tcp#$REGION"
+echo -e "${GREEN}$LINK${NC}"
+echo -e "${GREEN}$LINK2${NC}\n"
 }
 uninstall_xray() {
 systemctl stop xray >/dev/null 2>&1
