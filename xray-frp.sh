@@ -225,8 +225,7 @@ cat > /usr/local/etc/xray/config.json <<EOF
           ],
           "privateKey": "$PRIVATE_KEY",
           "shortIds": [
-            "$SHORTID",
-            ""
+            "$SHORTID"
           ]
         },
         "sockopt": {
@@ -310,17 +309,75 @@ if systemctl is-active --quiet frps 2>/dev/null; then
 log_success "FRPS 服务重启成功！"
 fi
 }
-get_xray_shortid() {
+get_xray_shortids_list() {
 local cfg="/usr/local/etc/xray/config.json"
 [ ! -f "$cfg" ] && return
-local sid=""
 if command -v jq >/dev/null 2>&1; then
-sid=$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0] // empty' "$cfg" 2>/dev/null)
+jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[] | select(length > 0)' "$cfg" 2>/dev/null
+else
+awk '/"shortIds"/{f=1} f{print; if(/\]/) exit}' "$cfg" 2>/dev/null | grep -o '"[^"]*"' | sed '1d;s/"//g' | grep -v '^$'
 fi
-if [ -z "$sid" ] || [ "$sid" = "null" ]; then
-sid=$(sed -n '/"shortIds"/,/\]/{ /"shortIds"[^[]*\[/s/.*\[[[:space:]]*"\([^"]*\)".*/\1/p; /"shortIds"/d; /"[^"]*"/s/.*"\([^"]*\)".*/\1/p }' "$cfg" 2>/dev/null | head -n 1)
+}
+get_xray_shortid() {
+local idx="${1:-0}"
+local line=$((idx + 1))
+get_xray_shortids_list | sed -n "${line}p"
+}
+validate_shortid() {
+local sid="$1"
+[[ "$sid" =~ ^[0-9a-fA-F]+$ ]] && [ ${#sid} -le 16 ] && [ $((${#sid} % 2)) -eq 0 ]
+}
+gen_random_shortid() {
+if command -v openssl >/dev/null 2>&1; then
+openssl rand -hex 4
+else
+head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 8
 fi
-echo "$sid"
+}
+save_xray_shortids() {
+local cfg="/usr/local/etc/xray/config.json"
+[ ! -f "$cfg" ] && return 1
+if [ $# -eq 0 ]; then
+return 1
+fi
+if command -v jq >/dev/null 2>&1; then
+local json_arr
+json_arr=$(printf '%s\n' "$@" | jq -R . | jq -s .)
+jq --argjson sids "$json_arr" '.inbounds[0].streamSettings.realitySettings.shortIds = $sids' "$cfg" > "${cfg}.tmp" && mv "${cfg}.tmp" "$cfg"
+else
+local IFS=','
+local sids_str="$*"
+awk -v sids="$sids_str" '
+BEGIN { in_sid=0; n=split(sids, arr, ",") }
+/"shortIds"/ {
+print "          \"shortIds\": ["
+for (i=1; i<=n; i++) {
+if (i < n) {
+print "            \"" arr[i] "\","
+} else {
+print "            \"" arr[i] "\""
+}
+}
+if ($0 ~ /\]/) {
+sub(/^.*\]/, "          ]", $0)
+print $0
+in_sid=0
+} else {
+in_sid=1
+}
+next
+}
+in_sid {
+if ($0 ~ /\]/) {
+sub(/^.*\]/, "          ]", $0)
+print $0
+in_sid=0
+}
+next
+}
+{ print }
+' "$cfg" > "${cfg}.tmp" && mv "${cfg}.tmp" "$cfg"
+fi
 }
 get_xray_sni() {
 local cfg="/usr/local/etc/xray/config.json"
@@ -362,40 +419,140 @@ restart_services
 log_success "Xray端口已修改为: $NEW_PORT"
 show_xray_link
 }
-modify_xray_shortid() {
+manage_xray_shortids() {
 if [ ! -f /usr/local/etc/xray/config.json ]; then
 echo -e "${RED}[错误] 未检测到 Xray 配置文件，请先安装 Xray${NC}"
 return
 fi
-local current_sid=$(get_xray_shortid)
-echo -e "\n当前 SHORTID: ${GREEN}${current_sid:-无}${NC}"
-read -p "请输入新的 SHORTID: " NEW_SHORTID
-if [ -z "$NEW_SHORTID" ]; then
-if command -v openssl >/dev/null 2>&1; then
-NEW_SHORTID=$(openssl rand -hex 4)
+while true; do
+local sids=()
+mapfile -t sids < <(get_xray_shortids_list)
+echo -e "\n${YELLOW}=== SHORTID 管理菜单 ===${NC}"
+echo -e "当前 SHORTID 列表:"
+if [ ${#sids[@]} -eq 0 ]; then
+echo -e "  ${RED}无${NC}"
 else
-NEW_SHORTID=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 8)
+local i
+for i in "${!sids[@]}"; do
+echo -e "  ${GREEN}$((i + 1)))${NC} ${sids[$i]}"
+done
 fi
-echo -e "已随机生成 SHORTID: ${GREEN}$NEW_SHORTID${NC}"
+echo -e "${GREEN}1.${NC} 添加 SHORTID"
+echo -e "${GREEN}2.${NC} 修改指定 SHORTID"
+echo -e "${GREEN}3.${NC} 删除指定 SHORTID"
+echo -e "${GREEN}4.${NC} 重置为默认 (abcdef12)"
+echo -e "${GREEN}0.${NC} 返回主菜单"
+echo -e "${YELLOW}========================${NC}"
+read -p "请选择操作 [0-4]: " sid_choice
+case $sid_choice in
+1)
+read -p "请输入要添加的 SHORTID (留空随机生成): " NEW_SID
+if [ -z "$NEW_SID" ]; then
+NEW_SID=$(gen_random_shortid)
+echo -e "已随机生成 SHORTID: ${GREEN}$NEW_SID${NC}"
 else
-if ! [[ "$NEW_SHORTID" =~ ^[0-9a-fA-F]+$ ]] || [ ${#NEW_SHORTID} -gt 16 ] || [ $((${#NEW_SHORTID} % 2)) -ne 0 ]; then
+if ! validate_shortid "$NEW_SID"; then
 echo -e "${RED}[错误] 无效的 SHORTID！必须是偶数长度(最长16位)的十六进制字符 (0-9, a-f)${NC}"
-return
+continue
 fi
-NEW_SHORTID=$(echo "$NEW_SHORTID" | tr 'A-F' 'a-f')
+NEW_SID=$(echo "$NEW_SID" | tr 'A-F' 'a-f')
 fi
-if command -v jq >/dev/null 2>&1; then
-jq --arg sid "$NEW_SHORTID" '.inbounds[0].streamSettings.realitySettings.shortIds = [$sid, ""]' /usr/local/etc/xray/config.json > /usr/local/etc/xray/config.json.tmp && mv /usr/local/etc/xray/config.json.tmp /usr/local/etc/xray/config.json
-else
-if grep -q '"shortIds"[^[]*\[ *"[^"]*"' /usr/local/etc/xray/config.json; then
-sed -i 's/\("shortIds"[^[]*\[ *"\)[^"]*/\1'"$NEW_SHORTID"'/' /usr/local/etc/xray/config.json
-else
-sed -i '/"shortIds"/,/\]/{ /"shortIds"/!s/"[^"]*"/"'"$NEW_SHORTID"'"/ }' /usr/local/etc/xray/config.json
+local exists=false
+local item
+for item in "${sids[@]}"; do
+if [ "$item" = "$NEW_SID" ]; then
+exists=true
+break
 fi
+done
+if [ "$exists" = true ]; then
+echo -e "${RED}[错误] SHORTID $NEW_SID 已存在${NC}"
+continue
 fi
+sids+=("$NEW_SID")
+save_xray_shortids "${sids[@]}"
 restart_services
-log_success "SHORTID已修改为: $NEW_SHORTID"
+log_success "已添加 SHORTID: $NEW_SID"
 show_xray_link
+;;
+2)
+if [ ${#sids[@]} -eq 0 ]; then
+echo -e "${RED}[错误] 当前没有可修改的 SHORTID，请先添加${NC}"
+continue
+fi
+read -p "请输入要修改的序号 [1-${#sids[@]}]: " mod_idx
+if ! [[ "$mod_idx" =~ ^[0-9]+$ ]] || [ "$mod_idx" -lt 1 ] || [ "$mod_idx" -gt ${#sids[@]} ]; then
+echo -e "${RED}[错误] 无效的序号${NC}"
+continue
+fi
+local arr_idx=$((mod_idx - 1))
+read -p "请输入新的 SHORTID (原值: ${sids[$arr_idx]}，留空随机生成): " NEW_SID
+if [ -z "$NEW_SID" ]; then
+NEW_SID=$(gen_random_shortid)
+echo -e "已随机生成 SHORTID: ${GREEN}$NEW_SID${NC}"
+else
+if ! validate_shortid "$NEW_SID"; then
+echo -e "${RED}[错误] 无效的 SHORTID！必须是偶数长度(最长16位)的十六进制字符 (0-9, a-f)${NC}"
+continue
+fi
+NEW_SID=$(echo "$NEW_SID" | tr 'A-F' 'a-f')
+fi
+local dup=false
+local j
+for j in "${!sids[@]}"; do
+if [ "$j" -ne "$arr_idx" ] && [ "${sids[$j]}" = "$NEW_SID" ]; then
+dup=true
+break
+fi
+done
+if [ "$dup" = true ]; then
+echo -e "${RED}[错误] SHORTID $NEW_SID 已存在${NC}"
+continue
+fi
+sids[$arr_idx]="$NEW_SID"
+save_xray_shortids "${sids[@]}"
+restart_services
+log_success "已更新序号 $mod_idx 的 SHORTID 为: $NEW_SID"
+show_xray_link
+;;
+3)
+if [ ${#sids[@]} -le 1 ]; then
+echo -e "${RED}[错误] 至少需要保留 1 个 SHORTID，无法删除${NC}"
+continue
+fi
+read -p "请输入要删除的序号 [1-${#sids[@]}]: " del_idx
+if ! [[ "$del_idx" =~ ^[0-9]+$ ]] || [ "$del_idx" -lt 1 ] || [ "$del_idx" -gt ${#sids[@]} ]; then
+echo -e "${RED}[错误] 无效的序号${NC}"
+continue
+fi
+local arr_del=$((del_idx - 1))
+local removed_sid="${sids[$arr_del]}"
+local new_sids=()
+local k
+for k in "${!sids[@]}"; do
+if [ "$k" -ne "$arr_del" ]; then
+new_sids+=("${sids[$k]}")
+fi
+done
+save_xray_shortids "${new_sids[@]}"
+restart_services
+log_success "已删除 SHORTID: $removed_sid"
+show_xray_link
+;;
+4)
+save_xray_shortids "abcdef12"
+restart_services
+log_success "已重置 SHORTID 为: abcdef12"
+show_xray_link
+;;
+0)
+return
+;;
+*)
+echo -e "${RED}无效的选择，请重试${NC}"
+;;
+esac
+done
 }
 modify_xray_sni() {
 if [ ! -f /usr/local/etc/xray/config.json ]; then
@@ -460,7 +617,6 @@ if command -v jq >/dev/null 2>&1; then
 UUID=$(jq -r '.inbounds[0].settings.clients[0].id' /usr/local/etc/xray/config.json)
 FLOW=$(jq -r '.inbounds[0].settings.clients[0].flow' /usr/local/etc/xray/config.json)
 SNI=$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' /usr/local/etc/xray/config.json)
-SHORTID=$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0]' /usr/local/etc/xray/config.json)
 PRIVATE_KEY=$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' /usr/local/etc/xray/config.json)
 PORT=$(jq -r '.inbounds[0].port' /usr/local/etc/xray/config.json)
 NET=$(jq -r '.inbounds[0].streamSettings.network' /usr/local/etc/xray/config.json)
@@ -468,11 +624,12 @@ else
 UUID=$(grep -oP '"id": *"\K[^"]+' /usr/local/etc/xray/config.json)
 FLOW=$(grep -oP '"flow": *"\K[^"]+' /usr/local/etc/xray/config.json)
 SNI=$(get_xray_sni)
-SHORTID=$(get_xray_shortid)
 PRIVATE_KEY=$(grep -oP '"privateKey": *"\K[^"]+' /usr/local/etc/xray/config.json)
 PORT=$(grep -oP '"port": *\K[0-9]+' /usr/local/etc/xray/config.json | head -1)
 NET=$(grep -oP '"network": *"\K[^"]+' /usr/local/etc/xray/config.json)
 fi
+local sids=()
+mapfile -t sids < <(get_xray_shortids_list)
 if [ -z "$SNI" ] || [ "$SNI" = "null" ]; then
 SNI=$(get_xray_sni)
 fi
@@ -483,9 +640,18 @@ REGION_CN=""
 [ -n "$REGION" ] && REGION_CN="${COUNTRY_MAP[$REGION]}"
 [ -z "$REGION_CN" ] && REGION_CN="$REGION"
 [ -z "$FP" ] && FP="chrome"
-LINK="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=$SHORTID&type=$NET#$REGION_CN"
 echo -e "\n${YELLOW}>>> 当前Xray Reality分享链接：${NC}"
-echo -e "${GREEN}$LINK${NC}\n"
+if [ ${#sids[@]} -eq 0 ]; then
+LINK="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=&type=$NET#$REGION_CN"
+echo -e "${GREEN}$LINK${NC}"
+else
+local sid
+for sid in "${sids[@]}"; do
+LINK="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=$sid&type=$NET#$REGION_CN"
+echo -e "${GREEN}$LINK${NC}"
+done
+fi
+echo ""
 }
 check_and_uninstall() {
 local has_installed=false
@@ -507,7 +673,7 @@ echo -e "${GREEN}1.${NC} 安装 Xray + FRPS"
 echo -e "${GREEN}2.${NC} 卸载 Xray + FRPS"
 echo -e "${GREEN}3.${NC} 卸载 FRPS"
 echo -e "${GREEN}4.${NC} 修改Xray端口"
-echo -e "${GREEN}5.${NC} 修改SHORTID密钥"
+echo -e "${GREEN}5.${NC} SHORTID管理"
 echo -e "${GREEN}6.${NC} 修改Xray SNI"
 echo -e "${GREEN}7.${NC} 查看Xray分享链接"
 echo -e "${GREEN}8.${NC} 退出"
@@ -540,7 +706,7 @@ log_success "FRPS 服务已卸载"
 modify_xray_port
 ;;
 5)
-modify_xray_shortid
+manage_xray_shortids
 ;;
 6)
 modify_xray_sni
