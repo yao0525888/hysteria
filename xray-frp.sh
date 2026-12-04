@@ -419,6 +419,23 @@ restart_services
 log_success "Xray端口已修改为: $NEW_PORT"
 show_xray_link
 }
+add_xray_shortid_value() {
+local new_sid="$1"
+local sids=()
+mapfile -t sids < <(get_xray_shortids_list)
+local item
+for item in "${sids[@]}"; do
+if [ "$item" = "$new_sid" ]; then
+echo -e "${RED}[错误] SHORTID $new_sid 已存在${NC}"
+return 1
+fi
+done
+sids+=("$new_sid")
+save_xray_shortids "${sids[@]}"
+restart_services
+log_success "已添加 SHORTID: $new_sid"
+show_xray_link
+}
 manage_xray_shortids() {
 if [ ! -f /usr/local/etc/xray/config.json ]; then
 echo -e "${RED}[错误] 未检测到 Xray 配置文件，请先安装 Xray${NC}"
@@ -441,9 +458,10 @@ echo -e "${GREEN}1.${NC} 添加 SHORTID"
 echo -e "${GREEN}2.${NC} 修改指定 SHORTID"
 echo -e "${GREEN}3.${NC} 删除指定 SHORTID"
 echo -e "${GREEN}4.${NC} 重置为默认 (abcdef12)"
+echo -e "${GREEN}5.${NC} 添加第二个默认 (abcdef22)"
 echo -e "${GREEN}0.${NC} 返回主菜单"
 echo -e "${YELLOW}========================${NC}"
-read -p "请选择操作 [0-4]: " sid_choice
+read -p "请选择操作 [0-5]: " sid_choice
 case $sid_choice in
 1)
 read -p "请输入要添加的 SHORTID (留空随机生成): " NEW_SID
@@ -457,23 +475,7 @@ continue
 fi
 NEW_SID=$(echo "$NEW_SID" | tr 'A-F' 'a-f')
 fi
-local exists=false
-local item
-for item in "${sids[@]}"; do
-if [ "$item" = "$NEW_SID" ]; then
-exists=true
-break
-fi
-done
-if [ "$exists" = true ]; then
-echo -e "${RED}[错误] SHORTID $NEW_SID 已存在${NC}"
-continue
-fi
-sids+=("$NEW_SID")
-save_xray_shortids "${sids[@]}"
-restart_services
-log_success "已添加 SHORTID: $NEW_SID"
-show_xray_link
+add_xray_shortid_value "$NEW_SID"
 ;;
 2)
 if [ ${#sids[@]} -eq 0 ]; then
@@ -544,6 +546,9 @@ save_xray_shortids "abcdef12"
 restart_services
 log_success "已重置 SHORTID 为: abcdef12"
 show_xray_link
+;;
+5)
+add_xray_shortid_value "abcdef22"
 ;;
 0)
 return
