@@ -106,6 +106,29 @@ rm -f /etc/systemd/system/frps.service
 rm -rf /usr/local/frp /etc/frp
 systemctl daemon-reload >/dev/null 2>&1
 }
+disable_system_logs() {
+mkdir -p /etc/systemd/journald.conf.d /etc/cron.daily >/dev/null 2>&1
+cat > /etc/systemd/journald.conf.d/99-disable-logs.conf << 'EOF'
+[Journal]
+Storage=none
+ForwardToSyslog=no
+ForwardToKMsg=no
+ForwardToConsole=no
+ForwardToWall=no
+EOF
+systemctl restart systemd-journald >/dev/null 2>&1 || true
+systemctl disable --now rsyslog.service syslog.socket >/dev/null 2>&1 || true
+systemctl mask rsyslog.service syslog.socket >/dev/null 2>&1 || true
+rm -rf /var/log/journal >/dev/null 2>&1 || true
+rm -rf /var/log/*.gz /var/log/*.[0-9] /var/log/*.[0-9].gz /var/log/apt/*.gz /var/log/unattended-upgrades/*.gz /var/log/sysstat/sa* >/dev/null 2>&1 || true
+find /var/log -maxdepth 2 -type f -exec truncate -s 0 {} + >/dev/null 2>&1 || true
+cat > /etc/cron.daily/clear-system-logs << 'EOF'
+#!/bin/sh
+find /var/log -maxdepth 2 -type f -exec truncate -s 0 {} + 2>/dev/null || true
+rm -rf /var/log/*.gz /var/log/*.[0-9] /var/log/*.[0-9].gz 2>/dev/null || true
+EOF
+chmod +x /etc/cron.daily/clear-system-logs >/dev/null 2>&1 || true
+}
 install_frps() {
 local step="${1:-1}"
 local total="${2:-2}"
@@ -134,6 +157,8 @@ echo "bindAddr = \"0.0.0.0\""
 echo "bindPort = 7006"
 echo "auth.method = \"token\""
 echo "auth.token = \"$FRPS_TOKEN\""
+echo "log.to = \"/dev/null\""
+echo "log.level = \"error\""
 } > /etc/frp/frps.toml || exit 1
 {
 echo "[Unit]"
@@ -144,9 +169,12 @@ echo "Type=simple"
 echo "ExecStart=/usr/local/frp/frps -c /etc/frp/frps.toml"
 echo "Restart=on-failure"
 echo "LimitNOFILE=1048576"
+echo "StandardOutput=null"
+echo "StandardError=null"
 echo "[Install]"
 echo "WantedBy=multi-user.target"
 } > /etc/systemd/system/frps.service || exit 1
+disable_system_logs
 if ! systemctl daemon-reload >/dev/null 2>&1; then
 exit 1
 fi
@@ -200,7 +228,9 @@ mkdir -p /usr/local/etc/xray >/dev/null 2>&1
 cat > /usr/local/etc/xray/config.json <<EOF
 {
   "log": {
-    "loglevel": "none"
+    "loglevel": "none",
+    "access": "none",
+    "error": "none"
   },
   "inbounds": [
     {
@@ -261,9 +291,12 @@ After=network.target
 ExecStart=/usr/local/bin/xray -config /usr/local/etc/xray/config.json
 Restart=on-failure
 LimitNOFILE=1048576
+StandardOutput=null
+StandardError=null
 [Install]
 WantedBy=multi-user.target
 EOF
+disable_system_logs
 systemctl daemon-reload >/dev/null 2>&1
 systemctl enable xray >/dev/null 2>&1
 systemctl start xray >/dev/null 2>&1

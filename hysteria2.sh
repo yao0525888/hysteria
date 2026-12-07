@@ -60,6 +60,29 @@ set_instance_vars() {
         INST_NAME="实例2"
     fi
 }
+disable_system_logs() {
+    mkdir -p /etc/systemd/journald.conf.d /etc/cron.daily >/dev/null 2>&1
+    cat > /etc/systemd/journald.conf.d/99-disable-logs.conf << 'EOF'
+[Journal]
+Storage=none
+ForwardToSyslog=no
+ForwardToKMsg=no
+ForwardToConsole=no
+ForwardToWall=no
+EOF
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+    systemctl disable --now rsyslog.service syslog.socket >/dev/null 2>&1 || true
+    systemctl mask rsyslog.service syslog.socket >/dev/null 2>&1 || true
+    rm -rf /var/log/journal >/dev/null 2>&1 || true
+    rm -rf /var/log/*.gz /var/log/*.[0-9] /var/log/*.[0-9].gz /var/log/apt/*.gz /var/log/unattended-upgrades/*.gz /var/log/sysstat/sa* >/dev/null 2>&1 || true
+    find /var/log -maxdepth 2 -type f -exec truncate -s 0 {} + >/dev/null 2>&1 || true
+    cat > /etc/cron.daily/clear-system-logs << 'EOF'
+#!/bin/sh
+find /var/log -maxdepth 2 -type f -exec truncate -s 0 {} + 2>/dev/null || true
+rm -rf /var/log/*.gz /var/log/*.[0-9] /var/log/*.[0-9].gz 2>/dev/null || true
+EOF
+    chmod +x /etc/cron.daily/clear-system-logs >/dev/null 2>&1 || true
+}
 install_hy2() {
     set_instance_vars $1
     if [[ -d "$CONF_DIR" ]]; then red "$INST_NAME 已存在"; sleep 2; menu; return; fi
@@ -175,12 +198,16 @@ Description=Hysteria 2 Server ($INST_NAME)
 After=network.target
 [Service]
 Type=simple
+Environment=HYSTERIA_LOG_LEVEL=error
 ExecStart=/usr/local/bin/hysteria server -c $CONF_DIR/config.yaml
 Restart=on-failure
 LimitNOFILE=1048576
+StandardOutput=null
+StandardError=null
 [Install]
 WantedBy=multi-user.target
 EOF
+    disable_system_logs
     systemctl daemon-reload
     systemctl enable ${SVC_NAME} > /dev/null 2>&1
     systemctl start ${SVC_NAME}
