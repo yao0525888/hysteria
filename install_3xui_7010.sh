@@ -52,6 +52,9 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
         "clients": [
           {
             "auth": "9e264d67-fe47-4d2f-b55e-631a12e46a30"
+          },
+          {
+            "auth": "abcdef22"
           }
         ]
       },
@@ -506,9 +509,42 @@ if not list_res.get("success"):
     raise RuntimeError(f"获取节点列表失败: {list_res.get('msg', '未知错误')}")
 existing_inbounds = list_res.get("obj") or []
 existing_by_port = {}
+used_emails = set()
 for item in existing_inbounds:
     if isinstance(item, dict) and item.get("port") is not None:
         existing_by_port[int(item["port"])] = item
+        ex_raw_set = item.get("settings")
+        ex_s_obj = json.loads(ex_raw_set) if isinstance(ex_raw_set, str) and ex_raw_set.strip() else (ex_raw_set if isinstance(ex_raw_set, dict) else {})
+        for ex_c in (ex_s_obj.get("clients") or []):
+            if isinstance(ex_c, dict) and ex_c.get("email"):
+                used_emails.add(str(ex_c["email"]).lower())
+def alloc_email(port):
+    seq = 1
+    while f"node-{port}-{seq}".lower() in used_emails:
+        seq += 1
+    email = f"node-{port}-{seq}"
+    used_emails.add(email.lower())
+    return email
+def normalize_client_item(raw_c, port, protocol):
+    c_item = copy.deepcopy(raw_c)
+    if not c_item.get("email"):
+        c_item["email"] = alloc_email(port)
+    else:
+        used_emails.add(str(c_item["email"]).lower())
+    c_item.setdefault("enable", True)
+    c_item.setdefault("limitIp", 0)
+    c_item.setdefault("totalGB", 0)
+    c_item.setdefault("expiryTime", 0)
+    c_item.setdefault("reset", 0)
+    c_item.setdefault("tgId", 0 if protocol == "hysteria" else "")
+    c_item.setdefault("comment", "")
+    if not c_item.get("subId"):
+        c_item["subId"] = random_sub_id()
+    return c_item
+def client_cred_key(c_item):
+    if not isinstance(c_item, dict):
+        return ""
+    return str(c_item.get("id") or c_item.get("auth") or c_item.get("password") or "")
 def normalize_reality_settings(rs, fallback_target=""):
     if rs.get("dest") and not rs.get("target"):
         rs["target"] = rs.pop("dest")
@@ -610,6 +646,7 @@ for idx, inbound in enumerate(inbounds, start=1):
         ex_item = existing_by_port[port]
         ex_raw_stream = ex_item.get("streamSettings")
         ex_stream = json.loads(ex_raw_stream) if isinstance(ex_raw_stream, str) and ex_raw_stream.strip() else (copy.deepcopy(ex_raw_stream) if isinstance(ex_raw_stream, dict) else {})
+        updated_existing = False
         if ex_stream.get("security") == "reality":
             ex_rs = ex_stream.setdefault("realitySettings", {})
             ex_rs_settings = ex_rs.get("settings") if isinstance(ex_rs.get("settings"), dict) else {}
@@ -645,30 +682,35 @@ for idx, inbound in enumerate(inbounds, start=1):
                 if not upd_res.get("success"):
                     raise RuntimeError(f"修复节点 {remark} (端口 {port}) 失败: {upd_res.get('msg', '未知错误')}")
                 summary_lines.append(f"已修复节点配置：{upd_payload['remark']} ({protocol}:{port})")
-                continue
+                updated_existing = True
         elif ex_stream.get("security") == "tls":
             ex_tls = ex_stream.get("tlsSettings") or {}
             for cert in (ex_tls.get("certificates") or []):
                 if isinstance(cert, dict) and cert.get("certificateFile") and cert.get("keyFile"):
                     ensure_tls_cert_files(cert["certificateFile"], cert["keyFile"], ex_tls.get("serverName", ""))
                     break
-        summary_lines.append(f"跳过已存在端口 {port} ({remark})")
+        ex_raw_set = ex_item.get("settings")
+        ex_set_obj = json.loads(ex_raw_set) if isinstance(ex_raw_set, str) and ex_raw_set.strip() else (ex_raw_set if isinstance(ex_raw_set, dict) else {})
+        ex_cred_keys = {client_cred_key(c) for c in (ex_set_obj.get("clients") or []) if client_cred_key(c)}
+        in_clients = (inbound.get("settings") or {}).get("clients") or []
+        for in_c in in_clients:
+            ck = client_cred_key(in_c)
+            if ck and ck not in ex_cred_keys and ex_item.get("id"):
+                new_c = normalize_client_item(in_c, port, protocol)
+                add_c_res = client.request_json("panel/api/clients/add", payload={"client": new_c, "inboundIds": [ex_item["id"]]})
+                if not add_c_res.get("success"):
+                    raise RuntimeError(f"追加客户端 {ck} 到端口 {port} 失败: {add_c_res.get('msg', '未知错误')}")
+                ex_cred_keys.add(ck)
+                summary_lines.append(f"已为端口 {port} 追加客户端：{new_c['email']} ({ck})")
+                updated_existing = True
+        if not updated_existing:
+            summary_lines.append(f"跳过已存在端口 {port} ({remark})")
         continue
     settings = copy.deepcopy(inbound.get("settings") or {})
     clients = settings.get("clients")
     if isinstance(clients, list):
-        for c_idx, c_item in enumerate(clients, start=1):
-            if not c_item.get("email"):
-                c_item["email"] = f"node-{port}-{c_idx}"
-            c_item.setdefault("enable", True)
-            c_item.setdefault("limitIp", 0)
-            c_item.setdefault("totalGB", 0)
-            c_item.setdefault("expiryTime", 0)
-            c_item.setdefault("reset", 0)
-            c_item.setdefault("tgId", 0 if protocol == "hysteria" else "")
-            c_item.setdefault("comment", "")
-            if not c_item.get("subId"):
-                c_item["subId"] = random_sub_id()
+        settings["clients"] = [normalize_client_item(c_item, port, protocol) for c_item in clients]
+        clients = settings["clients"]
     if protocol == "vless":
         settings.setdefault("decryption", "none")
         if isinstance(settings.get("fallbacks"), list) and not settings["fallbacks"]:
@@ -723,9 +765,6 @@ for idx, inbound in enumerate(inbounds, start=1):
     existing_by_port[port] = add_res.get("obj") if isinstance(add_res.get("obj"), dict) else {"port": port}
     summary_lines.append(f"已导入节点：{remark} ({protocol}:{port})")
     if protocol == "vless" and isinstance(clients, list) and clients:
-        c_first = clients[0]
-        uid = c_first.get("id", "")
-        flow = c_first.get("flow", "")
         if security == "reality":
             rs = stream.get("realitySettings") or {}
             rs_settings = rs.get("settings") or {}
@@ -736,25 +775,26 @@ for idx, inbound in enumerate(inbounds, start=1):
             sid_list = rs.get("shortIds") or []
             sid = sid_list[0] if sid_list else ""
             spx = rs_settings.get("spiderX", "/")
-            query_params = [f"type={urllib.parse.quote(network, safe='')}", "security=reality"]
-            if pbk:
-                query_params.append(f"pbk={urllib.parse.quote(pbk, safe='')}")
-            if fp:
-                query_params.append(f"fp={urllib.parse.quote(fp, safe='')}")
-            if sni:
-                query_params.append(f"sni={urllib.parse.quote(sni, safe='')}")
-            if sid:
-                query_params.append(f"sid={urllib.parse.quote(sid, safe='')}")
-            if spx:
-                query_params.append(f"spx={urllib.parse.quote(spx, safe='')}")
-            if flow:
-                query_params.append(f"flow={urllib.parse.quote(flow, safe='')}")
-            link = f"vless://{uid}@{server_ip}:{port}?{'&'.join(query_params)}#{urllib.parse.quote(remark, safe='')}"
-            summary_lines.append(f"节点链接：{link}")
+            for c_item in clients:
+                uid = c_item.get("id", "")
+                flow = c_item.get("flow", "")
+                query_params = [f"type={urllib.parse.quote(network, safe='')}", "security=reality"]
+                if pbk:
+                    query_params.append(f"pbk={urllib.parse.quote(pbk, safe='')}")
+                if fp:
+                    query_params.append(f"fp={urllib.parse.quote(fp, safe='')}")
+                if sni:
+                    query_params.append(f"sni={urllib.parse.quote(sni, safe='')}")
+                if sid:
+                    query_params.append(f"sid={urllib.parse.quote(sid, safe='')}")
+                if spx:
+                    query_params.append(f"spx={urllib.parse.quote(spx, safe='')}")
+                if flow:
+                    query_params.append(f"flow={urllib.parse.quote(flow, safe='')}")
+                link = f"vless://{uid}@{server_ip}:{port}?{'&'.join(query_params)}#{urllib.parse.quote(remark, safe='')}"
+                summary_lines.append(f"节点链接：{link}")
     elif protocol == "hysteria" and isinstance(clients, list) and clients:
-        c_first = clients[0]
-        auth = c_first.get("auth", "")
-        if security == "tls" and auth:
+        if security == "tls":
             tls_s = stream.get("tlsSettings") or {}
             tls_cs = tls_s.get("settings") or {}
             q = ["security=tls"]
@@ -775,8 +815,11 @@ for idx, inbound in enumerate(inbounds, start=1):
                         q.append("obfs=salamander")
                         q.append(f"obfs-password={urllib.parse.quote(obfs_pw, safe='')}")
                     break
-            link = f"hy2://{urllib.parse.quote(auth, safe='')}@{server_ip}:{port}?{'&'.join(q)}#{urllib.parse.quote(remark, safe='')}"
-            summary_lines.append(f"节点链接：{link}")
+            for c_item in clients:
+                auth = c_item.get("auth", "")
+                if auth:
+                    link = f"hy2://{urllib.parse.quote(auth, safe='')}@{server_ip}:{port}?{'&'.join(q)}#{urllib.parse.quote(remark, safe='')}"
+                    summary_lines.append(f"节点链接：{link}")
 for line in summary_lines:
     print("INFO=" + line)
 PYEOF
