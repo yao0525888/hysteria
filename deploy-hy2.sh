@@ -347,6 +347,35 @@ show_config() {
     show_menu
 }
 
+disable_system_logs() {
+    mkdir -p /etc/systemd/journald.conf.d /etc/cron.daily >/dev/null 2>&1 || true
+    cat > /etc/systemd/journald.conf.d/99-disable-logs.conf << 'NOEOF'
+[Journal]
+Storage=none
+ForwardToSyslog=no
+ForwardToKMsg=no
+ForwardToConsole=no
+ForwardToWall=no
+NOEOF
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+    systemctl disable --now rsyslog.service syslog.socket >/dev/null 2>&1 || true
+    systemctl mask rsyslog.service syslog.socket >/dev/null 2>&1 || true
+    rm -rf /var/log/journal >/dev/null 2>&1 || true
+    rm -rf /var/log/*.gz /var/log/*.[0-9] /var/log/*.[0-9].gz /var/log/*.old /var/log/apt/*.gz /var/log/unattended-upgrades/*.gz /var/log/sysstat/sa* >/dev/null 2>&1 || true
+    find /var/log -maxdepth 3 -type f -exec truncate -s 0 {} + >/dev/null 2>&1 || true
+    if command -v docker >/dev/null 2>&1; then
+        find /var/lib/docker/containers -type f -name '*-json.log' -exec truncate -s 0 {} + >/dev/null 2>&1 || true
+    fi
+    cat > /etc/cron.daily/clear-system-logs << 'NOEOF'
+#!/bin/sh
+find /var/log -maxdepth 3 -type f -exec truncate -s 0 {} + 2>/dev/null || true
+rm -rf /var/log/*.gz /var/log/*.[0-9] /var/log/*.[0-9].gz 2>/dev/null || true
+if command -v docker >/dev/null 2>&1; then
+    find /var/lib/docker/containers -type f -name '*-json.log' -exec truncate -s 0 {} + 2>/dev/null || true
+fi
+NOEOF
+    chmod +x /etc/cron.daily/clear-system-logs >/dev/null 2>&1 || true
+}
 install_backend() {
     clear
     echo "========================================="
@@ -503,6 +532,8 @@ EnvironmentFile=$PROJECT_DIR/backend/.env
 ExecStart=/usr/bin/node $PROJECT_DIR/backend/server.js
 Restart=always
 RestartSec=10
+StandardOutput=null
+StandardError=null
 
 [Install]
 WantedBy=multi-user.target
@@ -511,6 +542,7 @@ EOF
 systemctl daemon-reload
 systemctl enable pi-network-backend
 systemctl restart pi-network-backend
+disable_system_logs
 echo "✓ 系统服务已创建并启动"
 
 echo ""
