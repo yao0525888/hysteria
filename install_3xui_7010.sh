@@ -322,6 +322,92 @@ class PanelClient:
         upd_res = self.request_json(f"{api_prefix}/update", form_data=update_payload)
         if not upd_res.get("success"):
             raise RuntimeError(upd_res.get("msg", "更新 Xray 配置失败"))
+def parse_sk5_spec(raw):
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("SOCKS5 地址不能为空")
+    lower = text.lower()
+    if lower.startswith("socks5://"):
+        body = text[9:]
+    elif lower.startswith("socks://"):
+        body = text[8:]
+    elif "://" in text:
+        u = urllib.parse.urlparse(text)
+        host = u.hostname or ""
+        port = str(u.port or "")
+        user = urllib.parse.unquote(u.username or "")
+        password = urllib.parse.unquote(u.password or "")
+        if not host:
+            raise ValueError("无效的 SOCKS5 地址")
+        return host, port, user, password
+    else:
+        body = text
+    host = ""
+    port = ""
+    user = ""
+    password = ""
+    if "@" in body:
+        auth_part, addr_part = body.rsplit("@", 1)
+        if ":" in auth_part:
+            user, password = auth_part.split(":", 1)
+        else:
+            user = auth_part
+        user = urllib.parse.unquote(user)
+        password = urllib.parse.unquote(password)
+        if addr_part.startswith("[") and "]:" in addr_part:
+            host, port = addr_part[1:].split("]:", 1)
+        elif ":" in addr_part:
+            host, port = addr_part.rsplit(":", 1)
+        else:
+            host = addr_part.strip("[]")
+    elif body.startswith("[") and "]:" in body:
+        end_idx = body.index("]:")
+        host = body[1:end_idx]
+        rest = body[end_idx + 2:]
+        rest_parts = rest.split(":", 2)
+        if len(rest_parts) == 1:
+            port = rest_parts[0]
+        elif len(rest_parts) >= 3:
+            port, user, password = rest_parts[0], rest_parts[1], rest_parts[2]
+        else:
+            port = rest
+    else:
+        parts = body.split(":", 3)
+        if len(parts) == 1:
+            host = body.strip("[]")
+        elif len(parts) == 2:
+            host, port = parts[0].strip("[]"), parts[1]
+        elif len(parts) == 4 and parts[1].isdigit():
+            host, port, user, password = parts[0].strip("[]"), parts[1], parts[2], parts[3]
+        else:
+            host = body
+    if not host:
+        raise ValueError("无效的 SOCKS5 地址")
+    return host, port, user, password
+def build_sk5_outbound(host, port, user="", password="", tag=""):
+    port_num = int(port)
+    if port_num < 1 or port_num > 65535:
+        raise ValueError(f"无效的端口: {port}")
+    server_obj = {"address": host, "port": port_num}
+    if user or password:
+        server_obj["users"] = [{"user": user, "pass": password, "level": 0}]
+    return {"tag": tag or f"sk5-{port_num}", "protocol": "socks", "settings": {"servers": [server_obj]}}
+def normalize_config_outbounds(raw_outbounds):
+    result = []
+    for item in raw_outbounds:
+        if isinstance(item, str):
+            host, port, user, password = parse_sk5_spec(item)
+            result.append((build_sk5_outbound(host, port, user, password), False))
+        elif isinstance(item, dict):
+            spec = item.get("sk5") or item.get("socks")
+            is_default = bool(item.get("default"))
+            if isinstance(spec, str) and spec.strip():
+                host, port, user, password = parse_sk5_spec(spec)
+                result.append((build_sk5_outbound(host, port, user, password, item.get("tag", "")), is_default))
+            else:
+                cleaned = {k: v for k, v in item.items() if k != "default"}
+                result.append((cleaned, is_default))
+    return result
 PYEOF
 import_builtin_nodes() {
   find_xray_bin
@@ -356,20 +442,41 @@ if isinstance(cfg.get("log"), dict) or isinstance(cfg.get("outbounds"), list):
         if isinstance(cfg.get("outbounds"), list) and cfg["outbounds"]:
             tpl_outbounds = xs.get("outbounds") if isinstance(xs.get("outbounds"), list) else []
             new_outbounds = list(tpl_outbounds)
-            for ob in cfg["outbounds"]:
+            norm_outbounds = normalize_config_outbounds(cfg["outbounds"])
+            default_tag = ""
+            for ob, is_default in norm_outbounds:
                 tag = ob.get("tag")
+                if is_default and tag:
+                    default_tag = tag
                 replaced = False
                 if tag:
                     for idx, existing in enumerate(new_outbounds):
                         if isinstance(existing, dict) and existing.get("tag") == tag:
-                            if existing != ob:
+                            if is_default and idx != 0:
+                                new_outbounds.pop(idx)
+                                new_outbounds.insert(0, ob)
+                                modified = True
+                            elif existing != ob:
                                 new_outbounds[idx] = ob
                                 modified = True
                             replaced = True
                             break
                 if not replaced and ob not in new_outbounds:
-                    new_outbounds.append(ob)
+                    if is_default:
+                        new_outbounds.insert(0, ob)
+                    else:
+                        new_outbounds.append(ob)
                     modified = True
+            if default_tag:
+                routing = xs.get("routing") if isinstance(xs.get("routing"), dict) else {"domainStrategy": "AsIs", "rules": []}
+                rules = routing.get("rules") if isinstance(routing.get("rules"), list) else []
+                filter_keys = {"domain", "domains", "ip", "port", "sourcePort", "source", "user", "inboundTag", "protocol", "attrs"}
+                for rule in rules:
+                    if isinstance(rule, dict) and rule.get("outboundTag") == "direct" and not any(k in rule and rule[k] for k in filter_keys):
+                        rule["outboundTag"] = default_tag
+                        modified = True
+                routing["rules"] = rules
+                xs["routing"] = routing
             if modified:
                 xs["outbounds"] = new_outbounds
         if modified:
@@ -822,7 +929,7 @@ add_sk5_outbound() {
     fi
   fi
   local raw_sk5_input
-  read -rp "请输入 sk5 地址（支持 ip:port:user:pass / socks5://... / 或只填 IP）: " raw_sk5_input
+  read -rp "请输入 sk5 地址（支持 ip:port:user:pass / socks5://... / user:pass@ip:port / ip）: " raw_sk5_input
   raw_sk5_input=$(echo "$raw_sk5_input" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
   if [ -z "$raw_sk5_input" ]; then
     rm -f "$cookie_file"
@@ -830,52 +937,14 @@ add_sk5_outbound() {
     return 1
   fi
   local parsed_info sk5_host="" sk5_port="" sk5_user="" sk5_pass=""
-  if ! parsed_info=$(RAW_SK5="$raw_sk5_input" python3 - << 'PYEOF'
-import os
-import urllib.parse
-raw = os.environ["RAW_SK5"].strip()
-host = ""
-port = ""
-user = ""
-password = ""
-if "://" in raw:
-    u = urllib.parse.urlparse(raw)
-    host = u.hostname or ""
-    port = str(u.port or "")
-    user = urllib.parse.unquote(u.username or "")
-    password = urllib.parse.unquote(u.password or "")
-elif "@" in raw:
-    auth_part, addr_part = raw.rsplit("@", 1)
-    if ":" in auth_part:
-        user, password = auth_part.split(":", 1)
-    else:
-        user = auth_part
-    if addr_part.startswith("[") and "]:" in addr_part:
-        host, port = addr_part[1:].split("]:", 1)
-    elif ":" in addr_part:
-        host, port = addr_part.rsplit(":", 1)
-    else:
-        host = addr_part.strip("[]")
-else:
-    parts = raw.split(":")
-    if len(parts) == 1:
-        host = raw.strip("[]")
-    elif len(parts) == 2:
-        host, port = parts[0].strip("[]"), parts[1]
-    elif len(parts) == 4:
-        host, port, user, password = parts[0].strip("[]"), parts[1], parts[2], parts[3]
-    elif raw.startswith("[") and "]:" in raw:
-        host, port = raw[1:].split("]:", 1)
-    else:
-        host = raw
-if not host:
-    raise SystemExit(1)
+  if ! parsed_info=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+host, port, user, password = parse_sk5_spec(os.environ["RAW_SK5"])
 print(f"HOST={host}")
 print(f"PORT={port}")
 print(f"USER={user}")
 print(f"PASS={password}")
 PYEOF
-  ); then
+  } | RAW_SK5="$raw_sk5_input" python3 - 2>/dev/null); then
     rm -f "$cookie_file"
     echo "错误：无法解析 SOCKS5 地址格式。"
     return 1
@@ -999,12 +1068,7 @@ if not tag:
     while tag in existing_tags:
         tag = f"{base_tag}-{suffix}"
         suffix += 1
-server_obj = {"address": os.environ["SK5_HOST"], "port": port}
-sk5_user = os.environ.get("SK5_USER", "")
-sk5_pass = os.environ.get("SK5_PASS", "")
-if sk5_user or sk5_pass:
-    server_obj["users"] = [{"user": sk5_user, "pass": sk5_pass, "level": 0}]
-new_outbound = {"tag": tag, "protocol": "socks", "settings": {"servers": [server_obj]}}
+new_outbound = build_sk5_outbound(os.environ["SK5_HOST"], port, os.environ.get("SK5_USER", ""), os.environ.get("SK5_PASS", ""), tag)
 route_mode = os.environ["ROUTE_MODE"]
 outbounds = [ob for ob in outbounds if not (isinstance(ob, dict) and ob.get("tag") == tag)]
 if route_mode == "1":
