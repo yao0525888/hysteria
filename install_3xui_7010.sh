@@ -37,7 +37,8 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
           ],
           "privateKey": "SBznh0LAR5I-Xo2XDMAJrCC_UoS1Wb7gjycfKTFyZmA",
           "shortIds": [
-            "abcdef12"
+            "abcdef12",
+            "abcdef22"
           ]
         }
       }
@@ -612,9 +613,14 @@ for idx, inbound in enumerate(inbounds, start=1):
         if ex_stream.get("security") == "reality":
             ex_rs = ex_stream.setdefault("realitySettings", {})
             ex_rs_settings = ex_rs.get("settings") if isinstance(ex_rs.get("settings"), dict) else {}
-            if not ex_rs.get("target") or "dest" in ex_rs or not ex_rs_settings.get("publicKey"):
-                in_rs = in_stream.get("realitySettings") or {}
+            in_rs = in_stream.get("realitySettings") or {}
+            in_sids = in_rs.get("shortIds") or []
+            ex_sids = ex_rs.get("shortIds") if isinstance(ex_rs.get("shortIds"), list) else []
+            missing_sids = [s for s in in_sids if s not in ex_sids]
+            if not ex_rs.get("target") or "dest" in ex_rs or not ex_rs_settings.get("publicKey") or missing_sids:
                 fb_target = in_rs.get("target") or in_rs.get("dest") or ""
+                if missing_sids:
+                    ex_rs["shortIds"] = ex_sids + missing_sids
                 normalize_reality_settings(ex_rs, fb_target)
                 ex_settings = ex_item.get("settings")
                 ex_sniffing = ex_item.get("sniffing")
@@ -790,12 +796,63 @@ PYEOF
     esac
   done <<< "$py_output"
 }
+has_any_match() {
+  local pat matched
+  for pat in "$@"; do
+    if [[ "$pat" == *"*"* ]]; then
+      matched=$(compgen -G "$pat" 2>/dev/null || true)
+      if [ -n "$matched" ]; then
+        return 0
+      fi
+    elif [ -e "$pat" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+stop_and_remove_units() {
+  local pattern unit
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  for pattern in "$@"; do
+    for unit in $(systemctl list-units --plain --full --all --no-legend "$pattern" 2>/dev/null | awk '{print $1}'); do
+      systemctl stop "$unit" >/dev/null 2>&1 || true
+      systemctl disable "$unit" >/dev/null 2>&1 || true
+    done
+    for unit in $(systemctl list-unit-files --no-legend "$pattern" 2>/dev/null | awk '{print $1}'); do
+      systemctl disable "$unit" >/dev/null 2>&1 || true
+    done
+  done
+}
+cleanup_existing_xray_and_hy2() {
+  local need_reload=0
+  if has_any_match /usr/local/bin/xray /usr/bin/xray /usr/local/etc/xray /etc/xray /usr/local/share/xray /etc/systemd/system/xray*.service /lib/systemd/system/xray*.service || pgrep -f '^(/usr/local/bin/xray|/usr/bin/xray)' >/dev/null 2>&1; then
+    echo "检测到已安装的独立 Xray，正在卸载..."
+    stop_and_remove_units "xray.service" "xray@*.service"
+    pkill -f '^(/usr/local/bin/xray|/usr/bin/xray)' >/dev/null 2>&1 || true
+    rm -rf /etc/systemd/system/xray*.service /etc/systemd/system/xray*.service.d /lib/systemd/system/xray*.service /usr/local/bin/xray /usr/bin/xray /usr/local/etc/xray /etc/xray /usr/local/share/xray /var/log/xray
+    need_reload=1
+  fi
+  if has_any_match /usr/local/bin/hysteria /usr/bin/hysteria /etc/hysteria /etc/hysteria2 /root/hy /root/hy2 /etc/systemd/system/hysteria*.service /etc/systemd/system/hy2*.service /lib/systemd/system/hysteria*.service /lib/systemd/system/hy2*.service || pgrep -f '^(/usr/local/bin/hysteria|/usr/bin/hysteria)' >/dev/null 2>&1; then
+    echo "检测到已安装的 Hysteria2，正在卸载..."
+    stop_and_remove_units "hysteria*.service" "hy2*.service"
+    pkill -f '^(/usr/local/bin/hysteria|/usr/bin/hysteria)' >/dev/null 2>&1 || true
+    rm -rf /etc/systemd/system/hysteria*.service /etc/systemd/system/hysteria*.service.d /etc/systemd/system/hy2*.service /etc/systemd/system/hy2*.service.d /lib/systemd/system/hysteria*.service /lib/systemd/system/hy2*.service /usr/local/bin/hysteria /usr/bin/hysteria /etc/hysteria /etc/hysteria2 /root/hy /root/hy2 /var/log/hysteria*
+    need_reload=1
+  fi
+  if [ "$need_reload" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed >/dev/null 2>&1 || true
+  fi
+}
 install_panel() {
   echo "正在安装 3x-ui 面板，请稍候..."
   if ! command -v apt >/dev/null 2>&1; then
     echo "错误：当前系统不是基于 Debian/Ubuntu"
     exit 1
   fi
+  cleanup_existing_xray_and_hy2
   apt update -y >/dev/null 2>&1
   apt install -y curl socat sqlite3 python3 openssl >/dev/null 2>&1
   printf "y\n%s\n" "$PANEL_PORT" | bash <(curl -Ls "$INSTALL_SCRIPT_URL") >/dev/null 2>&1
