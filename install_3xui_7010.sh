@@ -90,27 +90,38 @@ find_xray_bin() {
     XRAY_BIN="$(command -v xray)"
   fi
 }
+get_setting_table() {
+  SETTING_TABLE="settings"
+  if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ] && command -v sqlite3 >/dev/null 2>&1; then
+    local detected
+    detected=$(sqlite3 "$DB_FILE" "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('settings', 'setting') LIMIT 1;" 2>/dev/null || echo "")
+    if [ -n "$detected" ]; then
+      SETTING_TABLE="$detected"
+    fi
+  fi
+}
 load_panel_conn_info() {
   PANEL_ACTIVE_PORT="$PANEL_PORT"
   PANEL_SCHEME="http"
   PANEL_HOST="127.0.0.1"
   WEB_BASE_PATH="/"
+  get_setting_table
   if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ] && command -v sqlite3 >/dev/null 2>&1; then
     local db_port db_path db_cert db_key db_listen
-    db_port=$(sqlite3 "$DB_FILE" "SELECT value FROM setting WHERE key = 'webPort';" 2>/dev/null || echo "")
+    db_port=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webPort';" 2>/dev/null || echo "")
     if [[ "$db_port" =~ ^[0-9]+$ ]] && [ "$db_port" -gt 0 ] && [ "$db_port" -le 65535 ]; then
       PANEL_ACTIVE_PORT="$db_port"
     fi
-    db_path=$(sqlite3 "$DB_FILE" "SELECT value FROM setting WHERE key = 'webBasePath';" 2>/dev/null || echo "")
+    db_path=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webBasePath';" 2>/dev/null || echo "")
     if [ -n "$db_path" ]; then
       WEB_BASE_PATH="$db_path"
     fi
-    db_cert=$(sqlite3 "$DB_FILE" "SELECT value FROM setting WHERE key = 'webCertFile';" 2>/dev/null || echo "")
-    db_key=$(sqlite3 "$DB_FILE" "SELECT value FROM setting WHERE key = 'webKeyFile';" 2>/dev/null || echo "")
+    db_cert=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webCertFile';" 2>/dev/null || echo "")
+    db_key=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webKeyFile';" 2>/dev/null || echo "")
     if [ -n "$db_cert" ] && [ -n "$db_key" ]; then
       PANEL_SCHEME="https"
     fi
-    db_listen=$(sqlite3 "$DB_FILE" "SELECT value FROM setting WHERE key = 'webListen';" 2>/dev/null || echo "")
+    db_listen=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webListen';" 2>/dev/null || echo "")
     if [ -n "$db_listen" ] && [ "$db_listen" != "0.0.0.0" ] && [ "$db_listen" != "::" ]; then
       PANEL_HOST="$db_listen"
     fi
@@ -142,112 +153,215 @@ wait_for_panel() {
   done
   return 1
 }
-sync_xray_template() {
-  if [ -z "$DB_FILE" ] || [ ! -f "$DB_FILE" ]; then
-    return 0
-  fi
-  local changed
-  if ! changed=$(CONFIG_FILE="$CONFIG_FILE" DEFAULT_CONFIG_JSON="$DEFAULT_CONFIG_JSON" DB_FILE="$DB_FILE" python3 - << 'PYEOF'
+read -r -d '' PY_HTTP_LIB << 'PYEOF' || true
+import http.cookiejar
 import json
 import os
-import sqlite3
-config_file = os.environ.get("CONFIG_FILE", "")
-if config_file and os.path.isfile(config_file):
-    with open(config_file, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-else:
-    cfg = json.loads(os.environ["DEFAULT_CONFIG_JSON"])
-db_file = os.environ["DB_FILE"]
-conn = sqlite3.connect(db_file)
-cur = conn.cursor()
-cur.execute("SELECT value FROM setting WHERE key = 'xrayTemplateConfig'")
-row = cur.fetchone()
-if not row or not row[0]:
-    conn.close()
-    print("0")
-    raise SystemExit(0)
-tpl = json.loads(row[0])
-modified = False
-if isinstance(cfg.get("log"), dict) and cfg["log"]:
-    tpl_log = tpl.get("log") if isinstance(tpl.get("log"), dict) else {}
-    merged_log = dict(tpl_log)
-    merged_log.update(cfg["log"])
-    if merged_log != tpl.get("log"):
-        tpl["log"] = merged_log
-        modified = True
-if isinstance(cfg.get("outbounds"), list) and cfg["outbounds"]:
-    tpl_outbounds = tpl.get("outbounds") if isinstance(tpl.get("outbounds"), list) else []
-    new_outbounds = list(tpl_outbounds)
-    for ob in cfg["outbounds"]:
-        tag = ob.get("tag")
-        replaced = False
-        if tag:
-            for idx, existing in enumerate(new_outbounds):
-                if isinstance(existing, dict) and existing.get("tag") == tag:
-                    if existing != ob:
-                        new_outbounds[idx] = ob
-                        modified = True
-                    replaced = True
-                    break
-        if not replaced and ob not in new_outbounds:
-            new_outbounds.append(ob)
-            modified = True
-    if modified:
-        tpl["outbounds"] = new_outbounds
-if modified:
-    cur.execute("UPDATE setting SET value = ? WHERE key = 'xrayTemplateConfig'", (json.dumps(tpl, ensure_ascii=False, indent=2),))
-    conn.commit()
-    print("1")
-else:
-    print("0")
-conn.close()
+import re
+import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
+class PanelClient:
+    def __init__(self, base_url, cookie_file=""):
+        self.base_url = base_url
+        self.cookie_file = cookie_file
+        if cookie_file:
+            self.jar = http.cookiejar.MozillaCookieJar(cookie_file)
+            if os.path.isfile(cookie_file) and os.path.getsize(cookie_file) > 0:
+                try:
+                    self.jar.load(ignore_discard=True, ignore_expires=True)
+                except Exception:
+                    pass
+        else:
+            self.jar = http.cookiejar.CookieJar()
+        ctx = ssl._create_unverified_context()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), urllib.request.HTTPCookieProcessor(self.jar))
+        self.csrf_token = ""
+    def _save_cookies(self):
+        if self.cookie_file and isinstance(self.jar, http.cookiejar.MozillaCookieJar):
+            self.jar.save(ignore_discard=True, ignore_expires=True)
+    def fetch_csrf(self):
+        token = ""
+        try:
+            req = urllib.request.Request(f"{self.base_url}csrf-token", headers={"Accept": "application/json", "Accept-Encoding": "identity"}, method="GET")
+            with self.opener.open(req, timeout=10) as resp:
+                hdr = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
+                if hdr:
+                    token = hdr.strip()
+                raw = resp.read().decode("utf-8", errors="ignore").strip()
+                if not token and raw:
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            for key in ("obj", "token", "csrfToken", "data"):
+                                val = parsed.get(key)
+                                if isinstance(val, str) and val.strip():
+                                    token = val.strip()
+                                    break
+                    except Exception:
+                        if not raw.startswith("<"):
+                            token = raw
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                pass
+        except Exception:
+            pass
+        if not token:
+            try:
+                req = urllib.request.Request(self.base_url, headers={"Accept": "text/html", "Accept-Encoding": "identity"}, method="GET")
+                with self.opener.open(req, timeout=10) as resp:
+                    hdr = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
+                    if hdr:
+                        token = hdr.strip()
+                    else:
+                        html = resp.read().decode("utf-8", errors="ignore")
+                        m = re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']', html, re.IGNORECASE)
+                        if not m:
+                            m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']csrf-token["\']', html, re.IGNORECASE)
+                        if m:
+                            token = m.group(1).strip()
+            except Exception:
+                pass
+        if token:
+            self.csrf_token = token
+        self._save_cookies()
+        return self.csrf_token
+    def request_json(self, path, payload=None, form_data=None, method=None, retry_csrf=True):
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            content_type = "application/json"
+            req_method = method or "POST"
+        elif form_data is not None:
+            data = urllib.parse.urlencode(form_data).encode("utf-8")
+            content_type = "application/x-www-form-urlencoded; charset=UTF-8"
+            req_method = method or "POST"
+        else:
+            data = None
+            content_type = ""
+            req_method = method or "GET"
+        if req_method in ("POST", "PUT", "DELETE") and not self.csrf_token:
+            self.fetch_csrf()
+        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if self.csrf_token:
+            headers["X-CSRF-Token"] = self.csrf_token
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=req_method)
+        try:
+            with self.opener.open(req, timeout=20) as resp:
+                hdr = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
+                if hdr:
+                    self.csrf_token = hdr.strip()
+                self._save_cookies()
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 403 and retry_csrf:
+                self.fetch_csrf()
+                return self.request_json(path, payload=payload, form_data=form_data, method=req_method, retry_csrf=False)
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+            if err_body:
+                raise RuntimeError(f"HTTP {e.code} ({path}): {err_body}")
+            raise
+    def login(self, username, password):
+        self.fetch_csrf()
+        res = self.request_json("login", payload={"username": username, "password": password})
+        if res.get("success"):
+            self.fetch_csrf()
+            self._save_cookies()
+            return True
+        return False
+    def get_xray_setting(self):
+        try:
+            xray_res = self.request_json("panel/api/xray/", method="POST")
+            api_prefix = "panel/api/xray"
+        except RuntimeError as e:
+            if "HTTP 404" in str(e):
+                xray_res = self.request_json("panel/xray/", method="POST")
+                api_prefix = "panel/xray"
+            else:
+                raise
+        if not xray_res.get("success"):
+            raise RuntimeError(xray_res.get("msg", "获取 Xray 模板失败"))
+        obj = xray_res.get("obj") or {}
+        outbound_test_url = obj.get("outboundTestUrl", "") if isinstance(obj, dict) else ""
+        raw_xs = obj.get("xraySetting") if isinstance(obj, dict) else obj
+        xs = json.loads(raw_xs) if isinstance(raw_xs, str) else (dict(raw_xs) if isinstance(raw_xs, dict) else {})
+        while isinstance(xs, dict) and "xraySetting" in xs and isinstance(xs["xraySetting"], (dict, str)):
+            inner = xs["xraySetting"]
+            xs = json.loads(inner) if isinstance(inner, str) else inner
+        return xs, outbound_test_url, api_prefix
+    def update_xray_setting(self, xs, outbound_test_url="", api_prefix="panel/api/xray"):
+        update_payload = {"xraySetting": json.dumps(xs, ensure_ascii=False, indent=2)}
+        if outbound_test_url:
+            update_payload["outboundTestUrl"] = outbound_test_url
+        upd_res = self.request_json(f"{api_prefix}/update", form_data=update_payload)
+        if not upd_res.get("success"):
+            raise RuntimeError(upd_res.get("msg", "更新 Xray 配置失败"))
 PYEOF
-  ); then
-    changed="0"
-  fi
-  if [ "$changed" = "1" ]; then
-    restart_xui_service
-    wait_for_panel || true
-  fi
-}
 import_builtin_nodes() {
   find_xray_bin
   NODE_SUMMARY_OUTPUT=""
   IMPORTED_PORTS=""
   local py_output
-  if ! py_output=$(CONFIG_FILE="$CONFIG_FILE" DEFAULT_CONFIG_JSON="$DEFAULT_CONFIG_JSON" PANEL_PORT="$PANEL_PORT" WEB_BASE_PATH="$WEB_BASE_PATH" USERNAME="$USERNAME" PASSWORD="$PASSWORD" XRAY_BIN="$XRAY_BIN" SERVER_IP="$SERVER_IP" python3 - << 'PYEOF'
+  if ! py_output=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
 import copy
-import http.cookiejar
-import json
-import os
 import re
 import secrets
 import string
 import subprocess
-import urllib.parse
-import urllib.request
 config_file = os.environ.get("CONFIG_FILE", "")
 if config_file and os.path.isfile(config_file):
     with open(config_file, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 else:
     cfg = json.loads(os.environ["DEFAULT_CONFIG_JSON"])
+client = PanelClient(os.environ["PANEL_BASE_URL"])
+if not client.login(os.environ["USERNAME"], os.environ["PASSWORD"]):
+    raise RuntimeError("登录面板失败")
+if isinstance(cfg.get("log"), dict) or isinstance(cfg.get("outbounds"), list):
+    try:
+        xs, outbound_test_url, api_prefix = client.get_xray_setting()
+        modified = False
+        if isinstance(cfg.get("log"), dict) and cfg["log"]:
+            tpl_log = xs.get("log") if isinstance(xs.get("log"), dict) else {}
+            merged_log = dict(tpl_log)
+            merged_log.update(cfg["log"])
+            if merged_log != xs.get("log"):
+                xs["log"] = merged_log
+                modified = True
+        if isinstance(cfg.get("outbounds"), list) and cfg["outbounds"]:
+            tpl_outbounds = xs.get("outbounds") if isinstance(xs.get("outbounds"), list) else []
+            new_outbounds = list(tpl_outbounds)
+            for ob in cfg["outbounds"]:
+                tag = ob.get("tag")
+                replaced = False
+                if tag:
+                    for idx, existing in enumerate(new_outbounds):
+                        if isinstance(existing, dict) and existing.get("tag") == tag:
+                            if existing != ob:
+                                new_outbounds[idx] = ob
+                                modified = True
+                            replaced = True
+                            break
+                if not replaced and ob not in new_outbounds:
+                    new_outbounds.append(ob)
+                    modified = True
+            if modified:
+                xs["outbounds"] = new_outbounds
+        if modified:
+            client.update_xray_setting(xs, outbound_test_url, api_prefix)
+    except Exception as e:
+        print(f"INFO=警告：同步模板配置跳过 ({e})")
 inbounds = cfg.get("inbounds") or []
 if not inbounds:
     raise SystemExit(0)
-base_url = f"http://127.0.0.1:{os.environ['PANEL_PORT']}{os.environ['WEB_BASE_PATH']}"
 xray_bin = os.environ.get("XRAY_BIN", "")
 server_ip = os.environ.get("SERVER_IP", "<你的公网IP>")
-jar = http.cookiejar.CookieJar()
-opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-def api_request(path, payload=None):
-    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method="POST" if data is not None else "GET")
-    with opener.open(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
 def derive_public_key(private_key):
     if not private_key or not xray_bin:
         return ""
@@ -260,10 +374,7 @@ def derive_public_key(private_key):
 def random_sub_id():
     alphabet = string.ascii_lowercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(16))
-login_res = api_request("login", {"username": os.environ["USERNAME"], "password": os.environ["PASSWORD"]})
-if not login_res.get("success"):
-    raise RuntimeError(f"登录面板失败: {login_res.get('msg', '未知错误')}")
-list_res = api_request("panel/api/inbounds/list")
+list_res = client.request_json("panel/api/inbounds/list")
 if not list_res.get("success"):
     raise RuntimeError(f"获取节点列表失败: {list_res.get('msg', '未知错误')}")
 existing_inbounds = list_res.get("obj") or []
@@ -285,22 +396,22 @@ for idx, inbound in enumerate(inbounds, start=1):
     settings = copy.deepcopy(inbound.get("settings") or {})
     clients = settings.get("clients")
     if isinstance(clients, list):
-        for c_idx, client in enumerate(clients, start=1):
-            if not client.get("email"):
-                client["email"] = f"node-{port}-{c_idx}"
-            client.setdefault("enable", True)
-            client.setdefault("limitIp", 0)
-            client.setdefault("totalGB", 0)
-            client.setdefault("expiryTime", 0)
-            client.setdefault("reset", 0)
-            client.setdefault("tgId", "")
-            if not client.get("subId"):
-                client["subId"] = random_sub_id()
+        for c_idx, c_item in enumerate(clients, start=1):
+            if not c_item.get("email"):
+                c_item["email"] = f"node-{port}-{c_idx}"
+            c_item.setdefault("enable", True)
+            c_item.setdefault("limitIp", 0)
+            c_item.setdefault("totalGB", 0)
+            c_item.setdefault("expiryTime", 0)
+            c_item.setdefault("reset", 0)
+            c_item.setdefault("tgId", "")
+            if not c_item.get("subId"):
+                c_item["subId"] = random_sub_id()
     if protocol == "vless":
         settings.setdefault("decryption", "none")
-        settings.setdefault("fallbacks", [])
+        if isinstance(settings.get("fallbacks"), list) and not settings["fallbacks"]:
+            settings.pop("fallbacks", None)
     stream = copy.deepcopy(inbound.get("streamSettings") or {})
-    stream.setdefault("externalProxy", [])
     network = stream.get("network", "tcp")
     security = stream.get("security", "none")
     if network == "tcp":
@@ -337,15 +448,15 @@ for idx, inbound in enumerate(inbounds, start=1):
     }
     if inbound.get("tag"):
         payload["tag"] = inbound["tag"]
-    add_res = api_request("panel/api/inbounds/add", payload)
+    add_res = client.request_json("panel/api/inbounds/add", payload=payload)
     if not add_res.get("success"):
         raise RuntimeError(f"添加节点 {remark} (端口 {port}) 失败: {add_res.get('msg', '未知错误')}")
     existing_ports.add(port)
     summary_lines.append(f"已导入节点：{remark} ({protocol}:{port})")
     if protocol == "vless" and isinstance(clients, list) and clients:
-        client = clients[0]
-        uid = client.get("id", "")
-        flow = client.get("flow", "")
+        c_first = clients[0]
+        uid = c_first.get("id", "")
+        flow = c_first.get("flow", "")
         if security == "reality":
             rs = stream.get("realitySettings") or {}
             rs_settings = rs.get("settings") or {}
@@ -375,7 +486,7 @@ print("PORTS=" + ",".join(ports_to_allow))
 for line in summary_lines:
     print("INFO=" + line)
 PYEOF
-  ); then
+  } | CONFIG_FILE="$CONFIG_FILE" DEFAULT_CONFIG_JSON="$DEFAULT_CONFIG_JSON" PANEL_BASE_URL="$PANEL_BASE_URL" USERNAME="$USERNAME" PASSWORD="$PASSWORD" XRAY_BIN="$XRAY_BIN" SERVER_IP="$SERVER_IP" python3 - 2>&1); then
     echo "警告：自动导入内置节点失败：$py_output"
     return 0
   fi
@@ -419,19 +530,19 @@ install_panel() {
   "$XUI_BIN" setting -port "$PANEL_PORT" >/dev/null 2>&1 || true
   "$XUI_BIN" setting -username "$USERNAME" -password "$PASSWORD" >/dev/null 2>&1 || true
   find_db_file
+  get_setting_table
   "$XUI_BIN" setting -webBasePath / >/dev/null 2>&1 || "$XUI_BIN" setting -webPath / >/dev/null 2>&1 || true
   if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ] && command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$DB_FILE" "UPDATE setting SET value = '/' WHERE key = 'webBasePath';" >/dev/null 2>&1 || \
-    sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO setting (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
-    WEB_PATH=$(sqlite3 "$DB_FILE" "SELECT value FROM setting WHERE key = 'webBasePath';" 2>/dev/null || echo "")
+    sqlite3 "$DB_FILE" "UPDATE ${SETTING_TABLE} SET value = '/' WHERE key = 'webBasePath';" >/dev/null 2>&1 || \
+    sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO ${SETTING_TABLE} (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
+    WEB_PATH=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webBasePath';" 2>/dev/null || echo "")
     if [ "$WEB_PATH" != "/" ]; then
-      sqlite3 "$DB_FILE" "DELETE FROM setting WHERE key = 'webBasePath'; INSERT INTO setting (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
+      sqlite3 "$DB_FILE" "DELETE FROM ${SETTING_TABLE} WHERE key = 'webBasePath'; INSERT INTO ${SETTING_TABLE} (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
     fi
   fi
   load_panel_conn_info
   restart_xui_service
   wait_for_panel || sleep 3
-  sync_xray_template
   if command -v ufw >/dev/null 2>&1; then
     ufw allow "${PANEL_PORT}"/tcp >/dev/null 2>&1 || true
   fi
@@ -507,6 +618,7 @@ reset_account() {
   SET_RESULT=$("$XUI_BIN" setting -username "$NEW_USERNAME" -password "$NEW_PASSWORD" 2>&1)
   echo "$SET_RESULT"
   find_db_file
+  get_setting_table
   if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ]; then
     if ! command -v sqlite3 >/dev/null 2>&1; then
       echo "安装 sqlite3 工具..."
@@ -514,8 +626,8 @@ reset_account() {
     fi
     if command -v sqlite3 >/dev/null 2>&1; then
       echo "设置面板路径为根目录..."
-      sqlite3 "$DB_FILE" "UPDATE setting SET value = '/' WHERE key = 'webBasePath';" 2>/dev/null || \
-      sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO setting (key, value) VALUES ('webBasePath', '/');" 2>/dev/null || true
+      sqlite3 "$DB_FILE" "UPDATE ${SETTING_TABLE} SET value = '/' WHERE key = 'webBasePath';" 2>/dev/null || \
+      sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO ${SETTING_TABLE} (key, value) VALUES ('webBasePath', '/');" 2>/dev/null || true
     fi
   fi
   echo "重启 x-ui 服务..."
@@ -533,27 +645,16 @@ panel_login_to_cookie() {
   local try_user="$1"
   local try_pass="$2"
   local cookie_file="$3"
-  PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" TRY_USER="$try_user" TRY_PASS="$try_pass" python3 - << 'PYEOF'
-import http.cookiejar
-import json
-import os
-import ssl
-import urllib.request
-jar = http.cookiejar.MozillaCookieJar(os.environ["COOKIE_FILE"])
-ctx = ssl._create_unverified_context()
-opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), urllib.request.HTTPCookieProcessor(jar))
-body = json.dumps({"username": os.environ["TRY_USER"], "password": os.environ["TRY_PASS"]}).encode("utf-8")
-req = urllib.request.Request(f"{os.environ['PANEL_BASE_URL']}login", data=body, headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
+  { printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+client = PanelClient(os.environ["PANEL_BASE_URL"], os.environ["COOKIE_FILE"])
 try:
-    with opener.open(req, timeout=10) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
-        if res.get("success"):
-            jar.save(ignore_discard=True, ignore_expires=True)
-            raise SystemExit(0)
+    if client.login(os.environ["TRY_USER"], os.environ["TRY_PASS"]):
+        raise SystemExit(0)
 except Exception:
     pass
 raise SystemExit(1)
 PYEOF
+  } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" TRY_USER="$try_user" TRY_PASS="$try_pass" python3 - >/dev/null 2>&1
 }
 add_sk5_outbound() {
   echo "==== 添加 SOCKS5(sk5) 出站 ===="
@@ -682,43 +783,12 @@ PYEOF
   sk5_tag=$(echo "$sk5_tag" | tr -d '[:space:]')
   echo "正在读取当前面板入站与出站配置..."
   local panel_snapshot
-  if ! panel_snapshot=$(PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" python3 - << 'PYEOF'
-import http.cookiejar
-import json
-import os
-import ssl
-import urllib.error
-import urllib.request
-jar = http.cookiejar.MozillaCookieJar(os.environ["COOKIE_FILE"])
-jar.load(ignore_discard=True, ignore_expires=True)
-ctx = ssl._create_unverified_context()
-opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), urllib.request.HTTPCookieProcessor(jar))
-def req_json(path):
-    req = urllib.request.Request(f"{os.environ['PANEL_BASE_URL']}{path}", headers={"Accept": "application/json"}, method="POST" if "xray" in path else "GET")
-    with opener.open(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-inb_res = req_json("panel/api/inbounds/list")
+  if ! panel_snapshot=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+client = PanelClient(os.environ["PANEL_BASE_URL"], os.environ["COOKIE_FILE"])
+client.fetch_csrf()
+inb_res = client.request_json("panel/api/inbounds/list")
 inbounds = inb_res.get("obj") or []
-try:
-    xray_res = req_json("panel/api/xray/")
-except urllib.error.HTTPError as e:
-    if e.code == 404:
-        xray_res = req_json("panel/xray/")
-    else:
-        raise
-if not xray_res.get("success"):
-    raise RuntimeError(xray_res.get("msg", "获取 Xray 模板失败"))
-obj = xray_res.get("obj") or {}
-raw_xs = obj.get("xraySetting") if isinstance(obj, dict) else obj
-if isinstance(raw_xs, str):
-    xs = json.loads(raw_xs)
-elif isinstance(raw_xs, dict):
-    xs = raw_xs
-else:
-    xs = {}
-while isinstance(xs, dict) and "xraySetting" in xs and isinstance(xs["xraySetting"], (dict, str)):
-    inner = xs["xraySetting"]
-    xs = json.loads(inner) if isinstance(inner, str) else inner
+xs, _, _ = client.get_xray_setting()
 out_tags = [ob.get("tag", "") for ob in (xs.get("outbounds") or []) if isinstance(ob, dict) and ob.get("tag")]
 print("OUTTAGS=" + ",".join(out_tags))
 for idx, item in enumerate(inbounds, start=1):
@@ -730,7 +800,7 @@ for idx, item in enumerate(inbounds, start=1):
     port = item.get("port", "")
     print(f"INB={idx}|{tag}|{remark}|{proto}|{port}")
 PYEOF
-  ); then
+  } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" python3 - 2>&1); then
     rm -f "$cookie_file"
     echo "错误：读取面板配置失败：$panel_snapshot"
     return 1
@@ -780,45 +850,10 @@ PYEOF
     return 1
   fi
   local apply_result
-  if ! apply_result=$(PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" SK5_HOST="$sk5_host" SK5_PORT="$sk5_port" SK5_USER="$sk5_user" SK5_PASS="$sk5_pass" SK5_TAG="$sk5_tag" ROUTE_MODE="$route_mode" SELECTED_INB="$selected_inb_indices" python3 - << 'PYEOF'
-import http.cookiejar
-import json
-import os
-import ssl
-import urllib.error
-import urllib.parse
-import urllib.request
-jar = http.cookiejar.MozillaCookieJar(os.environ["COOKIE_FILE"])
-jar.load(ignore_discard=True, ignore_expires=True)
-ctx = ssl._create_unverified_context()
-opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), urllib.request.HTTPCookieProcessor(jar))
-base_url = os.environ["PANEL_BASE_URL"]
-def req_json(path, form_data=None):
-    data = None if form_data is None else urllib.parse.urlencode(form_data).encode("utf-8")
-    headers = {"Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method="POST" if (data is not None or "xray" in path) else "GET")
-    with opener.open(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-try:
-    xray_res = req_json("panel/api/xray/")
-    api_prefix = "panel/api/xray"
-except urllib.error.HTTPError as e:
-    if e.code == 404:
-        xray_res = req_json("panel/xray/")
-        api_prefix = "panel/xray"
-    else:
-        raise
-if not xray_res.get("success"):
-    raise RuntimeError(xray_res.get("msg", "获取 Xray 设置失败"))
-obj = xray_res.get("obj") or {}
-outbound_test_url = obj.get("outboundTestUrl", "") if isinstance(obj, dict) else ""
-raw_xs = obj.get("xraySetting") if isinstance(obj, dict) else obj
-xs = json.loads(raw_xs) if isinstance(raw_xs, str) else (dict(raw_xs) if isinstance(raw_xs, dict) else {})
-while isinstance(xs, dict) and "xraySetting" in xs and isinstance(xs["xraySetting"], (dict, str)):
-    inner = xs["xraySetting"]
-    xs = json.loads(inner) if isinstance(inner, str) else inner
+  if ! apply_result=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+client = PanelClient(os.environ["PANEL_BASE_URL"], os.environ["COOKIE_FILE"])
+client.fetch_csrf()
+xs, outbound_test_url, api_prefix = client.get_xray_setting()
 outbounds = xs.get("outbounds")
 if not isinstance(outbounds, list):
     outbounds = []
@@ -859,7 +894,7 @@ if route_mode == "1":
             if not any(k in rule and rule[k] for k in filter_keys):
                 rule["outboundTag"] = tag
 elif route_mode == "2":
-    inb_res = req_json("panel/api/inbounds/list")
+    inb_res = client.request_json("panel/api/inbounds/list")
     inbounds = inb_res.get("obj") or []
     idx_map = {}
     for idx, item in enumerate(inbounds, start=1):
@@ -893,16 +928,11 @@ elif route_mode == "2":
     rules = cleaned_rules
 routing["rules"] = rules
 xs["routing"] = routing
-update_payload = {"xraySetting": json.dumps(xs, ensure_ascii=False, indent=2)}
-if outbound_test_url:
-    update_payload["outboundTestUrl"] = outbound_test_url
-upd_res = req_json(f"{api_prefix}/update", update_payload)
-if not upd_res.get("success"):
-    raise RuntimeError(upd_res.get("msg", "更新 Xray 配置失败"))
+client.update_xray_setting(xs, outbound_test_url, api_prefix)
 print(f"TAG={tag}")
 print("BOUND=" + ",".join(bound_tags))
 PYEOF
-  ); then
+  } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" SK5_HOST="$sk5_host" SK5_PORT="$sk5_port" SK5_USER="$sk5_user" SK5_PASS="$sk5_pass" SK5_TAG="$sk5_tag" ROUTE_MODE="$route_mode" SELECTED_INB="$selected_inb_indices" python3 - 2>&1); then
     rm -f "$cookie_file"
     echo "错误：添加 sk5 出站失败：$apply_result"
     return 1
