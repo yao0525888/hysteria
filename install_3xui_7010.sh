@@ -333,10 +333,38 @@ list_res = client.request_json("panel/api/inbounds/list")
 if not list_res.get("success"):
     raise RuntimeError(f"获取节点列表失败: {list_res.get('msg', '未知错误')}")
 existing_inbounds = list_res.get("obj") or []
-existing_ports = set()
+existing_by_port = {}
 for item in existing_inbounds:
     if isinstance(item, dict) and item.get("port") is not None:
-        existing_ports.add(int(item["port"]))
+        existing_by_port[int(item["port"])] = item
+def normalize_reality_settings(rs, fallback_target=""):
+    if rs.get("dest") and not rs.get("target"):
+        rs["target"] = rs.pop("dest")
+    else:
+        rs.pop("dest", None)
+    if not rs.get("target") and fallback_target:
+        rs["target"] = fallback_target
+    if not rs.get("target"):
+        sni_defaults = rs.get("serverNames") or []
+        if sni_defaults:
+            rs["target"] = f"{sni_defaults[0]}:443"
+    if "maxTimeDiff" in rs and "maxTimediff" not in rs:
+        rs["maxTimediff"] = rs.pop("maxTimeDiff")
+    else:
+        rs.pop("maxTimeDiff", None)
+    rs.setdefault("show", False)
+    rs.setdefault("xver", 0)
+    rs.setdefault("minClientVer", "")
+    rs.setdefault("maxClientVer", "")
+    rs.setdefault("maxTimediff", 0)
+    rs_settings = rs.setdefault("settings", {})
+    rs_settings.setdefault("fingerprint", "chrome")
+    rs_settings.setdefault("serverName", "")
+    rs_settings.setdefault("spiderX", "/")
+    if not rs_settings.get("publicKey") and rs.get("privateKey"):
+        derived_pbk = derive_public_key(rs["privateKey"])
+        if derived_pbk:
+            rs_settings["publicKey"] = derived_pbk
 ports_to_allow = []
 summary_lines = []
 for idx, inbound in enumerate(inbounds, start=1):
@@ -345,7 +373,41 @@ for idx, inbound in enumerate(inbounds, start=1):
     listen = inbound.get("listen", "")
     remark = inbound.get("remark") or inbound.get("tag") or f"{protocol}-{port}"
     ports_to_allow.append(str(port))
-    if port in existing_ports:
+    if port in existing_by_port:
+        ex_item = existing_by_port[port]
+        ex_raw_stream = ex_item.get("streamSettings")
+        ex_stream = json.loads(ex_raw_stream) if isinstance(ex_raw_stream, str) and ex_raw_stream.strip() else (copy.deepcopy(ex_raw_stream) if isinstance(ex_raw_stream, dict) else {})
+        if ex_stream.get("security") == "reality":
+            ex_rs = ex_stream.setdefault("realitySettings", {})
+            ex_rs_settings = ex_rs.get("settings") if isinstance(ex_rs.get("settings"), dict) else {}
+            if not ex_rs.get("target") or "dest" in ex_rs or not ex_rs_settings.get("publicKey"):
+                in_rs = (inbound.get("streamSettings") or {}).get("realitySettings") or {}
+                fb_target = in_rs.get("target") or in_rs.get("dest") or ""
+                normalize_reality_settings(ex_rs, fb_target)
+                ex_settings = ex_item.get("settings")
+                ex_sniffing = ex_item.get("sniffing")
+                upd_payload = {
+                    "id": ex_item["id"],
+                    "up": ex_item.get("up", 0),
+                    "down": ex_item.get("down", 0),
+                    "total": ex_item.get("total", 0),
+                    "remark": ex_item.get("remark") or remark,
+                    "enable": ex_item.get("enable", True),
+                    "expiryTime": ex_item.get("expiryTime", 0),
+                    "listen": ex_item.get("listen", ""),
+                    "port": int(ex_item.get("port", port)),
+                    "protocol": ex_item.get("protocol", protocol),
+                    "settings": ex_settings if isinstance(ex_settings, str) else json.dumps(ex_settings or {}, ensure_ascii=False),
+                    "streamSettings": json.dumps(ex_stream, ensure_ascii=False),
+                    "sniffing": ex_sniffing if isinstance(ex_sniffing, str) else json.dumps(ex_sniffing or {}, ensure_ascii=False),
+                }
+                if ex_item.get("tag"):
+                    upd_payload["tag"] = ex_item["tag"]
+                upd_res = client.request_json(f"panel/api/inbounds/update/{ex_item['id']}", payload=upd_payload)
+                if not upd_res.get("success"):
+                    raise RuntimeError(f"修复节点 {remark} (端口 {port}) 失败: {upd_res.get('msg', '未知错误')}")
+                summary_lines.append(f"已修复节点配置：{upd_payload['remark']} ({protocol}:{port})")
+                continue
         summary_lines.append(f"跳过已存在端口 {port} ({remark})")
         continue
     settings = copy.deepcopy(inbound.get("settings") or {})
@@ -373,27 +435,7 @@ for idx, inbound in enumerate(inbounds, start=1):
         stream.setdefault("tcpSettings", {"acceptProxyProtocol": False, "header": {"type": "none"}})
     if security == "reality":
         rs = stream.setdefault("realitySettings", {})
-        if rs.get("dest") and not rs.get("target"):
-            rs["target"] = rs.pop("dest")
-        else:
-            rs.pop("dest", None)
-        if not rs.get("target"):
-            sni_defaults = rs.get("serverNames") or []
-            if sni_defaults:
-                rs["target"] = f"{sni_defaults[0]}:443"
-        rs.setdefault("show", False)
-        rs.setdefault("xver", 0)
-        rs.setdefault("minClientVer", "")
-        rs.setdefault("maxClientVer", "")
-        rs.setdefault("maxTimeDiff", 0)
-        rs_settings = rs.setdefault("settings", {})
-        rs_settings.setdefault("fingerprint", "chrome")
-        rs_settings.setdefault("serverName", "")
-        rs_settings.setdefault("spiderX", "/")
-        if not rs_settings.get("publicKey") and rs.get("privateKey"):
-            derived_pbk = derive_public_key(rs["privateKey"])
-            if derived_pbk:
-                rs_settings["publicKey"] = derived_pbk
+        normalize_reality_settings(rs)
     sniffing = copy.deepcopy(inbound.get("sniffing") or {"enabled": True, "destOverride": ["http", "tls", "quic", "fakedns"], "metadataOnly": False, "routeOnly": False})
     payload = {
         "up": 0,
@@ -414,7 +456,7 @@ for idx, inbound in enumerate(inbounds, start=1):
     add_res = client.request_json("panel/api/inbounds/add", payload=payload)
     if not add_res.get("success"):
         raise RuntimeError(f"添加节点 {remark} (端口 {port}) 失败: {add_res.get('msg', '未知错误')}")
-    existing_ports.add(port)
+    existing_by_port[port] = add_res.get("obj") if isinstance(add_res.get("obj"), dict) else {"port": port}
     summary_lines.append(f"已导入节点：{remark} ({protocol}:{port})")
     if protocol == "vless" and isinstance(clients, list) and clients:
         c_first = clients[0]
@@ -513,49 +555,10 @@ install_panel() {
   SERVER_IP=$(curl -4s https://api.ipify.org 2>/dev/null || curl -4s https://ifconfig.me 2>/dev/null || echo "<你的公网IP>")
   echo "正在导入内置节点配置..."
   import_builtin_nodes
-  PANEL_DOMAIN_INPUT=""
-  read -rp "是否配置自定义域名用于访问面板？(y/N): " _use_domain
-  echo ""
-  if [[ "$_use_domain" =~ ^[Yy]$ ]]; then
-    read -rp "请输入域名（例如 panel.example.com）: " PANEL_DOMAIN_INPUT
-    PANEL_DOMAIN_INPUT=$(echo "$PANEL_DOMAIN_INPUT" | tr -d '[:space:]')
-    if [ -n "$PANEL_DOMAIN_INPUT" ]; then
-      echo "正在为域名 $PANEL_DOMAIN_INPUT 配置 nginx..."
-      apt update -y >/dev/null 2>&1
-      apt install -y nginx certbot python3-certbot-nginx >/dev/null 2>&1 || true
-      cat > /etc/nginx/sites-available/3x-ui << EOF
-server {
-    listen 80;
-    server_name ${PANEL_DOMAIN_INPUT};
-    location / {
-        proxy_pass http://127.0.0.1:${PANEL_PORT};
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-    }
-}
-EOF
-      ln -sf /etc/nginx/sites-available/3x-ui /etc/nginx/sites-enabled/ 2>/dev/null || true
-      rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-      nginx -t >/dev/null 2>&1 && systemctl restart nginx >/dev/null 2>&1
-      if command -v ufw >/dev/null 2>&1; then
-        ufw allow 80/tcp >/dev/null 2>&1 || true
-        ufw allow 443/tcp >/dev/null 2>&1 || true
-      fi
-    else
-      echo "域名为空，跳过域名配置。"
-    fi
-  else
-    :
-  fi
   echo ""
   echo -e "\033[0;32m✓ 服务安装完成\033[0m"
   echo ""
   echo -e "\033[1;33m3x-ui 管理面板地址:\033[0m"
-  if [ -n "$PANEL_DOMAIN_INPUT" ]; then
-    echo -e "\033[0;32mhttp://${PANEL_DOMAIN_INPUT}\033[0m"
-  fi
   echo -e "\033[0;32mhttp://${SERVER_IP}:${PANEL_PORT}\033[0m"
   echo ""
   echo "用户名：$USERNAME"
