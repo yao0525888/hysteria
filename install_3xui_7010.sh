@@ -51,10 +51,7 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
         "version": 2,
         "clients": [
           {
-            "auth": "9e264d67-fe47-4d2f-b55e-631a12e46a30"
-          },
-          {
-            "auth": "abcdef22"
+            "auth": "9e264d67-fe47-4d2f-b55e-731a12e46a30"
           }
         ]
       },
