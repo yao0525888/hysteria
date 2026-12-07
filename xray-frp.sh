@@ -107,7 +107,9 @@ rm -rf /usr/local/frp /etc/frp
 systemctl daemon-reload >/dev/null 2>&1
 }
 install_frps() {
-log_step "1" "2" "安装FRPS服务..."
+local step="${1:-1}"
+local total="${2:-2}"
+log_step "$step" "$total" "安装FRPS服务..."
 tune_system
 uninstall_frps
 local FRP_NAME="frp_${FRP_VERSION#v}_linux_amd64"
@@ -268,17 +270,21 @@ systemctl start xray >/dev/null 2>&1
 log_success "Xray启动成功"
 }
 cleanup() {
+cd /root >/dev/null 2>&1 || cd /
 rm -rf /usr/local/frp_* /usr/local/frp_*_linux_amd64
 }
-show_results() {
+show_frps_info() {
 echo -e "\n${YELLOW}>>> FRPS服务状态：${NC}"
 systemctl is-active frps
-echo -e "\n${YELLOW}>>> Xray服务状态：${NC}"
-systemctl is-active xray
 echo -e "\n${YELLOW}>>> FRPS信息：${NC}"
 echo -e "服务器地址: $(curl -s ifconfig.me || hostname -I | awk '{print $1}')"
 echo -e "FRPS 密码: $FRPS_TOKEN"
-echo -e "TCP端口: 7006"
+echo -e "TCP端口: $FRPS_PORT\n"
+}
+show_results() {
+show_frps_info
+echo -e "${YELLOW}>>> Xray服务状态：${NC}"
+systemctl is-active xray
 echo -e "\n${YELLOW}>>> Xray Reality 分享链接：${NC}"
 LINK="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=$SHORTID&type=tcp#$REGION"
 LINK2="vless://$UUID@$DOMAIN:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=$FP&pbk=$PUBLIC_KEY&sid=$SHORTID2&type=tcp#$REGION"
@@ -680,24 +686,25 @@ show_menu() {
 echo -e "${YELLOW}=== Xray & FRPS 管理脚本 ===${NC}"
 echo -e "${GREEN}1.${NC} 安装 Xray + FRPS"
 echo -e "${GREEN}2.${NC} 卸载 Xray + FRPS"
-echo -e "${GREEN}3.${NC} 卸载 FRPS"
-echo -e "${GREEN}4.${NC} 修改Xray端口"
-echo -e "${GREEN}5.${NC} SHORTID管理"
-echo -e "${GREEN}6.${NC} 修改Xray SNI"
-echo -e "${GREEN}7.${NC} 查看Xray分享链接"
-echo -e "${GREEN}8.${NC} 退出"
+echo -e "${GREEN}3.${NC} 安装 FRPS"
+echo -e "${GREEN}4.${NC} 卸载 FRPS"
+echo -e "${GREEN}5.${NC} 修改Xray端口"
+echo -e "${GREEN}6.${NC} SHORTID管理"
+echo -e "${GREEN}7.${NC} 修改Xray SNI"
+echo -e "${GREEN}8.${NC} 查看Xray分享链接"
+echo -e "${GREEN}9.${NC} 退出"
 echo -e "${YELLOW}===========================${NC}"
 }
 main() {
 check_root
 while true; do
 show_menu
-read -p "请选择操作 [1-8]: " choice
+read -p "请选择操作 [1-9]: " choice
 case $choice in
 1)
 check_and_uninstall
 install_dependencies
-install_frps
+install_frps "1" "2"
 install_xray
 cleanup
 show_results
@@ -708,22 +715,28 @@ uninstall_xray
 log_success "所有服务已卸载"
 ;;
 3)
+install_dependencies
+install_frps "1" "1"
+cleanup
+show_frps_info
+;;
+4)
 uninstall_frps
 log_success "FRPS 服务已卸载"
 ;;
-4)
+5)
 modify_xray_port
 ;;
-5)
+6)
 manage_xray_shortids
 ;;
-6)
+7)
 modify_xray_sni
 ;;
-7)
+8)
 show_xray_link
 ;;
-8)
+9)
 echo -e "${GREEN}退出脚本${NC}"
 exit 0
 ;;
