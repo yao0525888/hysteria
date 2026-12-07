@@ -118,12 +118,32 @@ backup_data() {
     rm -rf "$BACKUP_DIR"
     log_info "备份完成: ${BACKUP_DIR}.tar.gz"
 }
+prune_docker_build_cache() {
+    if command -v docker &> /dev/null; then
+        docker builder prune -af >/dev/null 2>&1 || true
+        docker image prune -f >/dev/null 2>&1 || true
+    fi
+}
+configure_journald_limit() {
+    if [ "$EUID" -eq 0 ] && command -v systemctl &> /dev/null; then
+        mkdir -p /etc/systemd/journald.conf.d
+        cat > /etc/systemd/journald.conf.d/limit.conf <<'EOF'
+[Journal]
+SystemMaxUse=100M
+MaxRetentionSec=7day
+EOF
+        systemctl restart systemd-journald 2>/dev/null || true
+    fi
+}
 update_app() {
     log_info "更新应用..."
     stop_services
     if [ -d .git ]; then git pull origin main; fi
     $DOCKER_COMPOSE_CMD build --no-cache app
     start_services
+    log_info "自动清理冗余构建缓存与旧镜像..."
+    prune_docker_build_cache
+    configure_journald_limit
 }
 clean_cache_logs() {
     log_info "开始清理服务器缓存和日志..."
@@ -133,10 +153,7 @@ clean_cache_logs() {
     if command -v tmpwatch &> /dev/null; then sudo tmpwatch -am 24 /tmp 2>/dev/null || true; elif command -v tmpreaper &> /dev/null; then sudo tmpreaper 24h /tmp 2>/dev/null || true; else find /tmp -type f -mtime +1 -delete 2>/dev/null || true; find /tmp -type d -empty -mtime +1 -delete 2>/dev/null || true; fi
     if command -v docker &> /dev/null; then
         docker container prune -f >/dev/null 2>&1 || true
-        docker image prune -f >/dev/null 2>&1 || true
-        docker volume prune -f >/dev/null 2>&1 || true
-        docker builder prune -f >/dev/null 2>&1 || true
-        docker system prune -f >/dev/null 2>&1 || true
+        prune_docker_build_cache
         if $DOCKER_COMPOSE_CMD ps -q | grep -q .; then
             for container in $($DOCKER_COMPOSE_CMD ps -q); do
                 if command -v truncate &> /dev/null; then
@@ -144,10 +161,15 @@ clean_cache_logs() {
                     if [ -f "$log_file" ]; then sudo truncate -s 0 "$log_file" 2>/dev/null || true; fi
                 fi
             done
+            if $DOCKER_COMPOSE_CMD ps -q nginx 2>/dev/null | grep -q .; then
+                $DOCKER_COMPOSE_CMD exec -T nginx sh -c 'for f in /var/log/nginx/*.log; do [ -f "$f" ] && [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -gt 104857600 ] && : > "$f"; done' 2>/dev/null || true
+                $DOCKER_COMPOSE_CMD exec -T nginx nginx -s reopen 2>/dev/null || true
+            fi
         fi
     fi
     if [ "$EUID" -eq 0 ]; then
-        journalctl --vacuum-time=7d 2>/dev/null || true
+        journalctl --vacuum-size=100M --vacuum-time=7d 2>/dev/null || true
+        configure_journald_limit
         if command -v apt-get &> /dev/null; then apt-get clean 2>/dev/null || true; apt-get autoclean 2>/dev/null || true; fi
         if command -v yum &> /dev/null; then yum clean all 2>/dev/null || true; fi
     fi
@@ -233,6 +255,7 @@ $SCRIPT_DIR/logs/*.log {
     endscript
 }
 EOF
+    configure_journald_limit
     if [ ! -f "docker/ssl/cert.pem" ]; then
         mkdir -p docker/ssl
         openssl req -x509 -newkey rsa:4096 -keyout docker/ssl/key.pem -out docker/ssl/cert.pem -days 365 -nodes -subj "/C=CN/ST=State/L=City/O=Organization/CN=localhost"
@@ -240,6 +263,7 @@ EOF
     fi
     start_services
     if [ -f "scripts/init-production.js" ]; then $DOCKER_COMPOSE_CMD exec -T app node scripts/init-production.js 2>/dev/null || true; fi
+    prune_docker_build_cache
     sudo systemctl enable activation-system || true
     log_info "系统安装与初始化启动完成！"
 }
