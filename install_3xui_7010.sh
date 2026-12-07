@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -e
-PANEL_PORT=7019
+PANEL_PORT=7010
 USERNAME="admin"
 PASSWORD="yao581581"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
@@ -39,6 +39,71 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
           "shortIds": [
             "abcdef12"
           ]
+        }
+      }
+    },
+    {
+      "port": 8443,
+      "listen": "0.0.0.0",
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "clients": [
+          {
+            "auth": "9e264d67-fe47-4d2f-b55e-631a12e46a30"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "hysteriaSettings": {
+          "version": 2,
+          "udpIdleTimeout": 60,
+          "masquerade": {
+            "type": "proxy",
+            "url": "https://www.bing.com",
+            "rewriteHost": true
+          }
+        },
+        "tlsSettings": {
+          "serverName": "www.bing.com",
+          "alpn": [
+            "h3"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "/etc/x-ui/hysteria_cert.crt",
+              "keyFile": "/etc/x-ui/hysteria_private.key",
+              "ocspStapling": 0,
+              "oneTimeLoading": false,
+              "usage": "encipherment",
+              "buildChain": false
+            }
+          ],
+          "settings": {
+            "fingerprint": "",
+            "pinnedPeerCertSha256": [
+              "ba515ecab2b16e232f66d7f504415833f3669605c4c416f957906156e75e8cd6"
+            ]
+          }
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "wGW1duwjo7gWV0F4aqJu44jJBG4ELk3WNgbs3ATJu3M"
+              }
+            }
+          ],
+          "quicParams": {
+            "congestion": "bbr",
+            "initStreamReceiveWindow": 16777216,
+            "maxStreamReceiveWindow": 16777216,
+            "initConnectionReceiveWindow": 33554432,
+            "maxConnectionReceiveWindow": 33554432
+          }
         }
       }
     }
@@ -261,7 +326,6 @@ PYEOF
 import_builtin_nodes() {
   find_xray_bin
   NODE_SUMMARY_OUTPUT=""
-  IMPORTED_PORTS=""
   local py_output
   if ! py_output=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
 import copy
@@ -365,14 +429,75 @@ def normalize_reality_settings(rs, fallback_target=""):
         derived_pbk = derive_public_key(rs["privateKey"])
         if derived_pbk:
             rs_settings["publicKey"] = derived_pbk
-ports_to_allow = []
+def download_text(url, expected_marker):
+    req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        content = resp.read().decode("utf-8", errors="ignore")
+        if expected_marker not in content:
+            raise RuntimeError("证书内容无效")
+        return content
+def ensure_tls_cert_files(cert_file, key_file, server_name):
+    os.makedirs(os.path.dirname(cert_file) or "/etc/x-ui", exist_ok=True)
+    os.makedirs(os.path.dirname(key_file) or "/etc/x-ui", exist_ok=True)
+    need_cert = not (os.path.isfile(cert_file) and os.path.getsize(cert_file) > 0 and os.path.isfile(key_file) and os.path.getsize(key_file) > 0)
+    if need_cert:
+        downloaded = False
+        try:
+            cert_pem = download_text("https://github.com/yao0525888/hysteria/releases/download/v1/cert.crt", "BEGIN CERTIFICATE")
+            key_pem = download_text("https://github.com/yao0525888/hysteria/releases/download/v1/private.key", "PRIVATE KEY")
+            with open(cert_file, "w", encoding="utf-8") as cf:
+                cf.write(cert_pem)
+            with open(key_file, "w", encoding="utf-8") as kf:
+                kf.write(key_pem)
+            downloaded = True
+        except Exception:
+            downloaded = False
+        if not downloaded:
+            cn = server_name or "www.bing.com"
+            subprocess.check_call(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "3650", "-subj", f"/CN={cn}", "-keyout", key_file, "-out", cert_file], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(cert_file, 0o644)
+        os.chmod(key_file, 0o644)
+    try:
+        out = subprocess.check_output(["openssl", "x509", "-in", cert_file, "-noout", "-fingerprint", "-sha256"], stderr=subprocess.DEVNULL, text=True, timeout=10)
+        m = re.search(r"=\s*([0-9A-Fa-f:]+)", out)
+        if m:
+            return m.group(1).replace(":", "").lower()
+    except Exception:
+        pass
+    return ""
+def normalize_tls_settings(tls_s, is_hysteria=False):
+    if is_hysteria:
+        tls_s.setdefault("serverName", "www.bing.com")
+        tls_s.setdefault("alpn", ["h3"])
+    else:
+        tls_s.setdefault("serverName", "")
+        tls_s.setdefault("alpn", ["h2", "http/1.1"])
+    tls_s.setdefault("minVersion", "1.2")
+    tls_s.setdefault("maxVersion", "1.3")
+    tls_s.setdefault("cipherSuites", "")
+    tls_s.setdefault("rejectUnknownSni", False)
+    tls_s.setdefault("disableSystemRoot", False)
+    tls_s.setdefault("enableSessionResumption", False)
+    tls_s.setdefault("echServerKeys", "")
+    tls_cs = tls_s.setdefault("settings", {})
+    tls_cs.setdefault("fingerprint", "" if is_hysteria else "chrome")
+    tls_cs.setdefault("echConfigList", "")
+    tls_cs.setdefault("pinnedPeerCertSha256", [])
+    tls_cs.setdefault("verifyPeerCertByName", "")
+    certs = tls_s.get("certificates") or []
+    for cert in certs:
+        if isinstance(cert, dict) and cert.get("certificateFile") and cert.get("keyFile"):
+            sha256_hex = ensure_tls_cert_files(cert["certificateFile"], cert["keyFile"], tls_s.get("serverName", ""))
+            if sha256_hex:
+                tls_cs["pinnedPeerCertSha256"] = [sha256_hex]
+            break
 summary_lines = []
 for idx, inbound in enumerate(inbounds, start=1):
     port = int(inbound["port"])
     protocol = inbound["protocol"]
     listen = inbound.get("listen", "")
     remark = inbound.get("remark") or inbound.get("tag") or f"{protocol}-{port}"
-    ports_to_allow.append(str(port))
+    in_stream = inbound.get("streamSettings") or {}
     if port in existing_by_port:
         ex_item = existing_by_port[port]
         ex_raw_stream = ex_item.get("streamSettings")
@@ -381,7 +506,7 @@ for idx, inbound in enumerate(inbounds, start=1):
             ex_rs = ex_stream.setdefault("realitySettings", {})
             ex_rs_settings = ex_rs.get("settings") if isinstance(ex_rs.get("settings"), dict) else {}
             if not ex_rs.get("target") or "dest" in ex_rs or not ex_rs_settings.get("publicKey"):
-                in_rs = (inbound.get("streamSettings") or {}).get("realitySettings") or {}
+                in_rs = in_stream.get("realitySettings") or {}
                 fb_target = in_rs.get("target") or in_rs.get("dest") or ""
                 normalize_reality_settings(ex_rs, fb_target)
                 ex_settings = ex_item.get("settings")
@@ -408,6 +533,12 @@ for idx, inbound in enumerate(inbounds, start=1):
                     raise RuntimeError(f"修复节点 {remark} (端口 {port}) 失败: {upd_res.get('msg', '未知错误')}")
                 summary_lines.append(f"已修复节点配置：{upd_payload['remark']} ({protocol}:{port})")
                 continue
+        elif ex_stream.get("security") == "tls":
+            ex_tls = ex_stream.get("tlsSettings") or {}
+            for cert in (ex_tls.get("certificates") or []):
+                if isinstance(cert, dict) and cert.get("certificateFile") and cert.get("keyFile"):
+                    ensure_tls_cert_files(cert["certificateFile"], cert["keyFile"], ex_tls.get("serverName", ""))
+                    break
         summary_lines.append(f"跳过已存在端口 {port} ({remark})")
         continue
     settings = copy.deepcopy(inbound.get("settings") or {})
@@ -421,21 +552,41 @@ for idx, inbound in enumerate(inbounds, start=1):
             c_item.setdefault("totalGB", 0)
             c_item.setdefault("expiryTime", 0)
             c_item.setdefault("reset", 0)
-            c_item.setdefault("tgId", "")
+            c_item.setdefault("tgId", 0 if protocol == "hysteria" else "")
+            c_item.setdefault("comment", "")
             if not c_item.get("subId"):
                 c_item["subId"] = random_sub_id()
     if protocol == "vless":
         settings.setdefault("decryption", "none")
         if isinstance(settings.get("fallbacks"), list) and not settings["fallbacks"]:
             settings.pop("fallbacks", None)
-    stream = copy.deepcopy(inbound.get("streamSettings") or {})
+    elif protocol == "hysteria":
+        settings.setdefault("version", 2)
+    stream = copy.deepcopy(in_stream)
     network = stream.get("network", "tcp")
     security = stream.get("security", "none")
     if network == "tcp":
         stream.setdefault("tcpSettings", {"acceptProxyProtocol": False, "header": {"type": "none"}})
+    elif network == "hysteria":
+        hs = stream.setdefault("hysteriaSettings", {})
+        hs.setdefault("version", 2)
+        hs.setdefault("udpIdleTimeout", 60)
+        if isinstance(hs.get("masquerade"), dict):
+            masq = hs["masquerade"]
+            masq.setdefault("type", "")
+            masq.setdefault("dir", "")
+            masq.setdefault("url", "")
+            masq.setdefault("rewriteHost", False)
+            masq.setdefault("insecure", False)
+            masq.setdefault("content", "")
+            masq.setdefault("headers", {})
+            masq.setdefault("statusCode", 0)
     if security == "reality":
         rs = stream.setdefault("realitySettings", {})
         normalize_reality_settings(rs)
+    elif security == "tls":
+        tls_s = stream.setdefault("tlsSettings", {})
+        normalize_tls_settings(tls_s, is_hysteria=(protocol == "hysteria"))
     sniffing = copy.deepcopy(inbound.get("sniffing") or {"enabled": True, "destOverride": ["http", "tls", "quic", "fakedns"], "metadataOnly": False, "routeOnly": False})
     payload = {
         "up": 0,
@@ -487,7 +638,32 @@ for idx, inbound in enumerate(inbounds, start=1):
                 query_params.append(f"flow={urllib.parse.quote(flow, safe='')}")
             link = f"vless://{uid}@{server_ip}:{port}?{'&'.join(query_params)}#{urllib.parse.quote(remark, safe='')}"
             summary_lines.append(f"节点链接：{link}")
-print("PORTS=" + ",".join(ports_to_allow))
+    elif protocol == "hysteria" and isinstance(clients, list) and clients:
+        c_first = clients[0]
+        auth = c_first.get("auth", "")
+        if security == "tls" and auth:
+            tls_s = stream.get("tlsSettings") or {}
+            tls_cs = tls_s.get("settings") or {}
+            q = ["security=tls"]
+            alpn_list = tls_s.get("alpn") or []
+            if alpn_list:
+                q.append(f"alpn={urllib.parse.quote(','.join(alpn_list), safe='')}")
+            sni = tls_s.get("serverName", "")
+            if sni:
+                q.append(f"sni={urllib.parse.quote(sni, safe='')}")
+            pins = tls_cs.get("pinnedPeerCertSha256") or []
+            if pins:
+                q.append(f"pinSHA256={urllib.parse.quote(pins[0], safe='')}")
+            fm_udp = (stream.get("finalmask") or {}).get("udp") or []
+            for mask in fm_udp:
+                if isinstance(mask, dict) and mask.get("type") == "salamander":
+                    obfs_pw = (mask.get("settings") or {}).get("password", "")
+                    if obfs_pw:
+                        q.append("obfs=salamander")
+                        q.append(f"obfs-password={urllib.parse.quote(obfs_pw, safe='')}")
+                    break
+            link = f"hy2://{urllib.parse.quote(auth, safe='')}@{server_ip}:{port}?{'&'.join(q)}#{urllib.parse.quote(remark, safe='')}"
+            summary_lines.append(f"节点链接：{link}")
 for line in summary_lines:
     print("INFO=" + line)
 PYEOF
@@ -497,9 +673,6 @@ PYEOF
   fi
   while IFS= read -r line; do
     case "$line" in
-      PORTS=*)
-        IMPORTED_PORTS="${line#PORTS=}"
-        ;;
       INFO=*)
         if [ -z "$NODE_SUMMARY_OUTPUT" ]; then
           NODE_SUMMARY_OUTPUT="${line#INFO=}"
@@ -509,14 +682,6 @@ PYEOF
         ;;
     esac
   done <<< "$py_output"
-  if command -v ufw >/dev/null 2>&1 && [ -n "$IMPORTED_PORTS" ]; then
-    local IFS=','
-    for p in $IMPORTED_PORTS; do
-      if [ -n "$p" ]; then
-        ufw allow "${p}"/tcp >/dev/null 2>&1 || true
-      fi
-    done
-  fi
 }
 install_panel() {
   echo "正在安装 3x-ui 面板，请稍候..."
@@ -525,7 +690,7 @@ install_panel() {
     exit 1
   fi
   apt update -y >/dev/null 2>&1
-  apt install -y curl socat sqlite3 python3 >/dev/null 2>&1
+  apt install -y curl socat sqlite3 python3 openssl >/dev/null 2>&1
   printf "y\n%s\n" "$PANEL_PORT" | bash <(curl -Ls "$INSTALL_SCRIPT_URL") >/dev/null 2>&1
   find_xui_bin
   if [ -z "$XUI_BIN" ]; then
@@ -547,9 +712,6 @@ install_panel() {
   load_panel_conn_info
   restart_xui_service
   wait_for_panel || sleep 3
-  if command -v ufw >/dev/null 2>&1; then
-    ufw allow "${PANEL_PORT}"/tcp >/dev/null 2>&1 || true
-  fi
   echo ""
   echo "==== 安装完成 ===="
   SERVER_IP=$(curl -4s https://api.ipify.org 2>/dev/null || curl -4s https://ifconfig.me 2>/dev/null || echo "<你的公网IP>")
@@ -738,8 +900,7 @@ PYEOF
   if [ -z "$sk5_user" ] && [ -z "$sk5_pass" ]; then
     read -rp "请输入 sk5 用户名（无认证请直接回车）: " sk5_user
     if [ -n "$sk5_user" ]; then
-      read -rsp "请输入 sk5 密码: " sk5_pass
-      echo ""
+      read -rp "请输入 sk5 密码: " sk5_pass
     fi
   fi
   local sk5_tag
@@ -785,9 +946,9 @@ PYEOF
   echo "2) 绑定指定入站节点走此 sk5"
   echo "3) 仅添加到出站列表（不改动路由规则）"
   local route_mode
-  read -rp "请输入选项[1/2/3]（默认1）: " route_mode
+  read -rp "请输入选项[1/2/3]（默认2）: " route_mode
   if [ -z "$route_mode" ]; then
-    route_mode="1"
+    route_mode="2"
   fi
   local selected_inb_indices=""
   if [ "$route_mode" = "2" ]; then
@@ -801,7 +962,14 @@ PYEOF
       IFS='|' read -r i_idx i_tag i_remark i_proto i_port <<< "$item"
       echo "${i_idx}) [${i_tag}] ${i_remark} (${i_proto}:${i_port})"
     done
-    read -rp "请输入要绑定的节点编号（多选用逗号分隔，例如 1,2）: " selected_inb_indices
+    if [ "${#inb_display[@]}" -eq 1 ]; then
+      read -rp "请输入要绑定的节点编号（回车默认1）: " selected_inb_indices
+      if [ -z "$selected_inb_indices" ]; then
+        selected_inb_indices="1"
+      fi
+    else
+      read -rp "请输入要绑定的节点编号（多选用逗号分隔，例如 1,2）: " selected_inb_indices
+    fi
     selected_inb_indices=$(echo "$selected_inb_indices" | tr -d '[:space:]')
     if [ -z "$selected_inb_indices" ]; then
       rm -f "$cookie_file"
@@ -927,18 +1095,29 @@ PYEOF
   fi
 }
 uninstall_panel() {
-  echo "==== 卸载 3x-ui 面板 ===="
-  if command -v x-ui >/dev/null 2>&1; then
-    x-ui uninstall
-  elif command -v 3x-ui >/dev/null 2>&1; then
-    3x-ui uninstall
-  elif [ -x /usr/local/x-ui/x-ui ]; then
-    /usr/local/x-ui/x-ui uninstall
-  elif [ -x /usr/local/3x-ui/3x-ui ]; then
-    /usr/local/3x-ui/3x-ui uninstall
-  else
-    echo "未找到 x-ui / 3x-ui 可执行文件，可能尚未安装。"
+  echo "==== 卸载 3x-ui 面板并清理所有数据 ===="
+  local xui_cmd=""
+  for cmd in "x-ui" "3x-ui" "/usr/bin/x-ui" "/usr/local/bin/x-ui"; do
+    if command -v "$cmd" >/dev/null 2>&1 || [ -x "$cmd" ]; then
+      xui_cmd="$cmd"
+      break
+    fi
+  done
+  if [ -n "$xui_cmd" ]; then
+    printf "y\n" | "$xui_cmd" uninstall >/dev/null 2>&1 || true
   fi
+  systemctl stop x-ui 2>/dev/null || service x-ui stop 2>/dev/null || true
+  systemctl disable x-ui 2>/dev/null || true
+  systemctl stop 3x-ui 2>/dev/null || true
+  systemctl disable 3x-ui 2>/dev/null || true
+  pkill -f "/usr/local/x-ui" 2>/dev/null || true
+  pkill -f "/usr/local/3x-ui" 2>/dev/null || true
+  rm -rf /etc/systemd/system/x-ui.service /etc/systemd/system/x-ui.service.d /etc/systemd/system/3x-ui.service /etc/systemd/system/3x-ui.service.d
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl reset-failed 2>/dev/null || true
+  rm -rf /etc/x-ui /etc/3x-ui /usr/local/x-ui /usr/local/3x-ui /etc/default/x-ui /var/log/x-ui* /var/log/3x-ui* /var/log/xray*
+  rm -f /usr/bin/x-ui /usr/bin/3x-ui /usr/local/bin/x-ui /usr/local/bin/3x-ui
+  echo -e "\033[0;32m✓ 3x-ui 面板及所有数据已彻底卸载删除\033[0m"
 }
 echo "====== 3x-ui 管理脚本 ======"
 echo "1) 安装面板"
