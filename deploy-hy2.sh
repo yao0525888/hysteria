@@ -298,6 +298,8 @@ show_config() {
     ENABLE_LIMIT=$(grep "^ENABLE_LIMIT=" $PROJECT_DIR/backend/.env | cut -d'=' -f2)
     
     HYSTERIA_PORT=$(grep "^HYSTERIA_PORT=" $PROJECT_DIR/backend/.env | cut -d'=' -f2)
+    HYSTERIA_PORT2=$(grep "^HYSTERIA_PORT2=" $PROJECT_DIR/backend/.env | cut -d'=' -f2)
+    [ -z "$HYSTERIA_PORT2" ] && HYSTERIA_PORT2="7050"
     HYSTERIA_PASSWORD=$(grep "^HYSTERIA_PASSWORD=" $PROJECT_DIR/backend/.env | cut -d'=' -f2)
     HYSTERIA_MASQUERADE_HOST=$(grep "^HYSTERIA_MASQUERADE_HOST=" $PROJECT_DIR/backend/.env | cut -d'=' -f2)
     
@@ -324,7 +326,8 @@ show_config() {
     echo "  限速开关: $ENABLE_LIMIT"
     echo ""
     echo "Hysteria 2 配置:"
-    echo "  端口: $HYSTERIA_PORT"
+    echo "  实例1端口: $HYSTERIA_PORT"
+    echo "  实例2端口: $HYSTERIA_PORT2"
     echo "  密码: $HYSTERIA_PASSWORD"
     echo "  伪装网站: $HYSTERIA_MASQUERADE_HOST"
     echo ""
