@@ -3,7 +3,8 @@ set -e
 PANEL_PORT=7010
 USERNAME="admin"
 PASSWORD="yao581581"
-INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
+PANEL_VERSION="v3.12.0"
+INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/MHSanaei/3x-ui/${PANEL_VERSION}/install.sh"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="${SCRIPT_DIR}/config.json"
 read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
@@ -887,7 +888,7 @@ cleanup_existing_xray_and_hy2() {
   fi
 }
 install_panel() {
-  echo "正在安装 3x-ui 面板，请稍候..."
+  echo "正在安装 3x-ui ${PANEL_VERSION} 面板，请稍候..."
   if ! command -v apt >/dev/null 2>&1; then
     echo "错误：当前系统不是基于 Debian/Ubuntu"
     exit 1
@@ -895,7 +896,20 @@ install_panel() {
   cleanup_existing_xray_and_hy2
   apt update -y >/dev/null 2>&1
   apt install -y curl socat sqlite3 python3 openssl >/dev/null 2>&1
-  printf "y\n%s\n" "$PANEL_PORT" | bash <(curl -Ls "$INSTALL_SCRIPT_URL") >/dev/null 2>&1
+  INSTALL_SCRIPT_TMP=$(mktemp)
+  INSTALL_LOG_TMP=$(mktemp)
+  if ! curl -fsSL "$INSTALL_SCRIPT_URL" -o "$INSTALL_SCRIPT_TMP"; then
+    rm -f "$INSTALL_SCRIPT_TMP" "$INSTALL_LOG_TMP"
+    echo "错误：下载 3x-ui ${PANEL_VERSION} 安装脚本失败"
+    return 1
+  fi
+  if ! env XUI_NONINTERACTIVE=1 XUI_PANEL_PORT="$PANEL_PORT" XUI_USERNAME="$USERNAME" XUI_PASSWORD="$PASSWORD" XUI_WEB_BASE_PATH="/" XUI_DB_TYPE="sqlite" XUI_SSL_MODE="none" bash "$INSTALL_SCRIPT_TMP" "$PANEL_VERSION" </dev/null >"$INSTALL_LOG_TMP" 2>&1; then
+    tail -n 20 "$INSTALL_LOG_TMP" >&2 || true
+    rm -f "$INSTALL_SCRIPT_TMP" "$INSTALL_LOG_TMP"
+    echo "错误：安装 3x-ui ${PANEL_VERSION} 失败"
+    return 1
+  fi
+  rm -f "$INSTALL_SCRIPT_TMP" "$INSTALL_LOG_TMP"
   find_xui_bin
   if [ -z "$XUI_BIN" ]; then
     echo "错误：未找到 x-ui 可执行文件"
