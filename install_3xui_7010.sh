@@ -30,7 +30,7 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
         "security": "reality",
         "realitySettings": {
           "show": false,
-          "dest": "dash.cloudflare.com:443",
+          "target": "dash.cloudflare.com:443",
           "xver": 0,
           "serverNames": [
             "dash.cloudflare.com"
@@ -90,38 +90,27 @@ find_xray_bin() {
     XRAY_BIN="$(command -v xray)"
   fi
 }
-get_setting_table() {
-  SETTING_TABLE="settings"
-  if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ] && command -v sqlite3 >/dev/null 2>&1; then
-    local detected
-    detected=$(sqlite3 "$DB_FILE" "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('settings', 'setting') LIMIT 1;" 2>/dev/null || echo "")
-    if [ -n "$detected" ]; then
-      SETTING_TABLE="$detected"
-    fi
-  fi
-}
 load_panel_conn_info() {
   PANEL_ACTIVE_PORT="$PANEL_PORT"
   PANEL_SCHEME="http"
   PANEL_HOST="127.0.0.1"
   WEB_BASE_PATH="/"
-  get_setting_table
   if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ] && command -v sqlite3 >/dev/null 2>&1; then
     local db_port db_path db_cert db_key db_listen
-    db_port=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webPort';" 2>/dev/null || echo "")
+    db_port=$(sqlite3 "$DB_FILE" "SELECT value FROM settings WHERE key = 'webPort';" 2>/dev/null || echo "")
     if [[ "$db_port" =~ ^[0-9]+$ ]] && [ "$db_port" -gt 0 ] && [ "$db_port" -le 65535 ]; then
       PANEL_ACTIVE_PORT="$db_port"
     fi
-    db_path=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webBasePath';" 2>/dev/null || echo "")
+    db_path=$(sqlite3 "$DB_FILE" "SELECT value FROM settings WHERE key = 'webBasePath';" 2>/dev/null || echo "")
     if [ -n "$db_path" ]; then
       WEB_BASE_PATH="$db_path"
     fi
-    db_cert=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webCertFile';" 2>/dev/null || echo "")
-    db_key=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webKeyFile';" 2>/dev/null || echo "")
+    db_cert=$(sqlite3 "$DB_FILE" "SELECT value FROM settings WHERE key = 'webCertFile';" 2>/dev/null || echo "")
+    db_key=$(sqlite3 "$DB_FILE" "SELECT value FROM settings WHERE key = 'webKeyFile';" 2>/dev/null || echo "")
     if [ -n "$db_cert" ] && [ -n "$db_key" ]; then
       PANEL_SCHEME="https"
     fi
-    db_listen=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webListen';" 2>/dev/null || echo "")
+    db_listen=$(sqlite3 "$DB_FILE" "SELECT value FROM settings WHERE key = 'webListen';" 2>/dev/null || echo "")
     if [ -n "$db_listen" ] && [ "$db_listen" != "0.0.0.0" ] && [ "$db_listen" != "::" ]; then
       PANEL_HOST="$db_listen"
     fi
@@ -183,46 +172,19 @@ class PanelClient:
             self.jar.save(ignore_discard=True, ignore_expires=True)
     def fetch_csrf(self):
         token = ""
+        req = urllib.request.Request(f"{self.base_url}csrf-token", headers={"Accept": "application/json", "Accept-Encoding": "identity"}, method="GET")
         try:
-            req = urllib.request.Request(f"{self.base_url}csrf-token", headers={"Accept": "application/json", "Accept-Encoding": "identity"}, method="GET")
             with self.opener.open(req, timeout=10) as resp:
                 hdr = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
                 if hdr:
                     token = hdr.strip()
                 raw = resp.read().decode("utf-8", errors="ignore").strip()
                 if not token and raw:
-                    try:
-                        parsed = json.loads(raw)
-                        if isinstance(parsed, dict):
-                            for key in ("obj", "token", "csrfToken", "data"):
-                                val = parsed.get(key)
-                                if isinstance(val, str) and val.strip():
-                                    token = val.strip()
-                                    break
-                    except Exception:
-                        if not raw.startswith("<"):
-                            token = raw
-        except urllib.error.HTTPError as e:
-            if e.code != 404:
-                pass
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("obj"), str):
+                        token = parsed["obj"].strip()
         except Exception:
             pass
-        if not token:
-            try:
-                req = urllib.request.Request(self.base_url, headers={"Accept": "text/html", "Accept-Encoding": "identity"}, method="GET")
-                with self.opener.open(req, timeout=10) as resp:
-                    hdr = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
-                    if hdr:
-                        token = hdr.strip()
-                    else:
-                        html = resp.read().decode("utf-8", errors="ignore")
-                        m = re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']', html, re.IGNORECASE)
-                        if not m:
-                            m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']csrf-token["\']', html, re.IGNORECASE)
-                        if m:
-                            token = m.group(1).strip()
-            except Exception:
-                pass
         if token:
             self.csrf_token = token
         self._save_cookies()
@@ -276,15 +238,8 @@ class PanelClient:
             return True
         return False
     def get_xray_setting(self):
-        try:
-            xray_res = self.request_json("panel/api/xray/", method="POST")
-            api_prefix = "panel/api/xray"
-        except RuntimeError as e:
-            if "HTTP 404" in str(e):
-                xray_res = self.request_json("panel/xray/", method="POST")
-                api_prefix = "panel/xray"
-            else:
-                raise
+        api_prefix = "panel/api/xray"
+        xray_res = self.request_json(f"{api_prefix}/", method="POST")
         if not xray_res.get("success"):
             raise RuntimeError(xray_res.get("msg", "获取 Xray 模板失败"))
         obj = xray_res.get("obj") or {}
@@ -418,6 +373,14 @@ for idx, inbound in enumerate(inbounds, start=1):
         stream.setdefault("tcpSettings", {"acceptProxyProtocol": False, "header": {"type": "none"}})
     if security == "reality":
         rs = stream.setdefault("realitySettings", {})
+        if rs.get("dest") and not rs.get("target"):
+            rs["target"] = rs.pop("dest")
+        else:
+            rs.pop("dest", None)
+        if not rs.get("target"):
+            sni_defaults = rs.get("serverNames") or []
+            if sni_defaults:
+                rs["target"] = f"{sni_defaults[0]}:443"
         rs.setdefault("show", False)
         rs.setdefault("xver", 0)
         rs.setdefault("minClientVer", "")
@@ -530,14 +493,13 @@ install_panel() {
   "$XUI_BIN" setting -port "$PANEL_PORT" >/dev/null 2>&1 || true
   "$XUI_BIN" setting -username "$USERNAME" -password "$PASSWORD" >/dev/null 2>&1 || true
   find_db_file
-  get_setting_table
-  "$XUI_BIN" setting -webBasePath / >/dev/null 2>&1 || "$XUI_BIN" setting -webPath / >/dev/null 2>&1 || true
+  "$XUI_BIN" setting -webBasePath / >/dev/null 2>&1 || true
   if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ] && command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$DB_FILE" "UPDATE ${SETTING_TABLE} SET value = '/' WHERE key = 'webBasePath';" >/dev/null 2>&1 || \
-    sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO ${SETTING_TABLE} (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
-    WEB_PATH=$(sqlite3 "$DB_FILE" "SELECT value FROM ${SETTING_TABLE} WHERE key = 'webBasePath';" 2>/dev/null || echo "")
+    sqlite3 "$DB_FILE" "UPDATE settings SET value = '/' WHERE key = 'webBasePath';" >/dev/null 2>&1 || \
+    sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO settings (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
+    WEB_PATH=$(sqlite3 "$DB_FILE" "SELECT value FROM settings WHERE key = 'webBasePath';" 2>/dev/null || echo "")
     if [ "$WEB_PATH" != "/" ]; then
-      sqlite3 "$DB_FILE" "DELETE FROM ${SETTING_TABLE} WHERE key = 'webBasePath'; INSERT INTO ${SETTING_TABLE} (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
+      sqlite3 "$DB_FILE" "DELETE FROM settings WHERE key = 'webBasePath'; INSERT INTO settings (key, value) VALUES ('webBasePath', '/');" >/dev/null 2>&1 || true
     fi
   fi
   load_panel_conn_info
@@ -618,7 +580,6 @@ reset_account() {
   SET_RESULT=$("$XUI_BIN" setting -username "$NEW_USERNAME" -password "$NEW_PASSWORD" 2>&1)
   echo "$SET_RESULT"
   find_db_file
-  get_setting_table
   if [ -n "$DB_FILE" ] && [ -f "$DB_FILE" ]; then
     if ! command -v sqlite3 >/dev/null 2>&1; then
       echo "安装 sqlite3 工具..."
@@ -626,8 +587,8 @@ reset_account() {
     fi
     if command -v sqlite3 >/dev/null 2>&1; then
       echo "设置面板路径为根目录..."
-      sqlite3 "$DB_FILE" "UPDATE ${SETTING_TABLE} SET value = '/' WHERE key = 'webBasePath';" 2>/dev/null || \
-      sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO ${SETTING_TABLE} (key, value) VALUES ('webBasePath', '/');" 2>/dev/null || true
+      sqlite3 "$DB_FILE" "UPDATE settings SET value = '/' WHERE key = 'webBasePath';" 2>/dev/null || \
+      sqlite3 "$DB_FILE" "INSERT OR REPLACE INTO settings (key, value) VALUES ('webBasePath', '/');" 2>/dev/null || true
     fi
   fi
   echo "重启 x-ui 服务..."
