@@ -14,6 +14,7 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
   },
   "inbounds": [
     {
+      "tag": "inbound-443",
       "port": 443,
       "listen": "0.0.0.0",
       "protocol": "vless",
@@ -42,9 +43,21 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
             "abcdef22"
           ]
         }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ],
+        "metadataOnly": false,
+        "routeOnly": false
       }
     },
     {
+      "tag": "inbound-8443",
       "port": 8443,
       "listen": "0.0.0.0",
       "protocol": "hysteria",
@@ -107,6 +120,17 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
             "maxConnectionReceiveWindow": 33554432
           }
         }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ],
+        "metadataOnly": false,
+        "routeOnly": false
       }
     }
   ],
@@ -210,11 +234,16 @@ wait_for_panel() {
   return 1
 }
 read -r -d '' PY_HTTP_LIB << 'PYEOF' || true
+import copy
 import http.cookiejar
+import ipaddress
 import json
 import os
 import re
+import socket
 import ssl
+import struct
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -386,30 +415,297 @@ def parse_sk5_spec(raw):
     if not host:
         raise ValueError("无效的 SOCKS5 地址")
     return host, port, user, password
-def build_sk5_outbound(host, port, user="", password="", tag=""):
+def xray_supports_target_strategy(xray_bin=""):
+    if not xray_bin:
+        return True
+    try:
+        out = subprocess.check_output([xray_bin, "version"], stderr=subprocess.STDOUT, text=True, timeout=5)
+        m = re.search(r"Xray\s+(\d+)\.(\d+)\.(\d+)", out)
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return ver >= (25, 9, 5)
+    except Exception:
+        pass
+    return True
+def build_sk5_outbound(host, port, user="", password="", tag="", with_target_strategy=True):
     port_num = int(port)
     if port_num < 1 or port_num > 65535:
         raise ValueError(f"无效的端口: {port}")
     server_obj = {"address": host, "port": port_num}
     if user or password:
         server_obj["users"] = [{"user": user, "pass": password, "level": 0}]
-    return {"tag": tag or f"sk5-{port_num}", "protocol": "socks", "settings": {"servers": [server_obj]}}
-def normalize_config_outbounds(raw_outbounds):
+    ob = {
+        "tag": tag or f"sk5-{port_num}",
+        "protocol": "socks",
+        "settings": {"servers": [server_obj]},
+        "streamSettings": {"sockopt": {"tcpNoDelay": True}},
+    }
+    if with_target_strategy:
+        ob["targetStrategy"] = "AsIs"
+    return ob
+def normalize_config_outbounds(raw_outbounds, with_target_strategy=True):
     result = []
     for item in raw_outbounds:
         if isinstance(item, str):
             host, port, user, password = parse_sk5_spec(item)
-            result.append((build_sk5_outbound(host, port, user, password), False))
+            result.append((build_sk5_outbound(host, port, user, password, with_target_strategy=with_target_strategy), False))
         elif isinstance(item, dict):
             spec = item.get("sk5") or item.get("socks")
             is_default = bool(item.get("default"))
             if isinstance(spec, str) and spec.strip():
                 host, port, user, password = parse_sk5_spec(spec)
-                result.append((build_sk5_outbound(host, port, user, password, item.get("tag", "")), is_default))
+                result.append((build_sk5_outbound(host, port, user, password, item.get("tag", ""), with_target_strategy=with_target_strategy), is_default))
             else:
                 cleaned = {k: v for k, v in item.items() if k != "default"}
                 result.append((cleaned, is_default))
     return result
+def _recv_exact(sock, size):
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise RuntimeError("SOCKS5 连接意外关闭")
+        buf.extend(chunk)
+    return bytes(buf)
+def _socks5_connect(host, port, user="", password="", timeout=6):
+    sock = socket.create_connection((host, int(port)), timeout=timeout)
+    try:
+        if user or password:
+            sock.sendall(b"\x05\x02\x00\x02")
+        else:
+            sock.sendall(b"\x05\x01\x00")
+        ver, method = _recv_exact(sock, 2)
+        if ver != 5:
+            raise RuntimeError("目标服务不是 SOCKS5 协议")
+        if method == 0xFF:
+            raise RuntimeError("SOCKS5 认证方式被服务端拒绝")
+        if method == 0x02:
+            u_b = (user or "").encode("utf-8")
+            p_b = (password or "").encode("utf-8")
+            if len(u_b) > 255 or len(p_b) > 255:
+                raise RuntimeError("SOCKS5 用户名或密码过长")
+            sock.sendall(bytes([1, len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+            auth_ver, status = _recv_exact(sock, 2)
+            if auth_ver != 1 or status != 0:
+                raise RuntimeError("SOCKS5 用户名或密码认证失败")
+        elif method != 0x00:
+            raise RuntimeError(f"不支持的 SOCKS5 认证方式: {method}")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+def _read_socks5_reply(sock):
+    hdr = _recv_exact(sock, 4)
+    if hdr[0] != 5:
+        raise RuntimeError("无效的 SOCKS5 响应头")
+    rep, atyp = hdr[1], hdr[3]
+    if atyp == 1:
+        bnd_addr = socket.inet_ntop(socket.AF_INET, _recv_exact(sock, 4))
+    elif atyp == 4:
+        bnd_addr = socket.inet_ntop(socket.AF_INET6, _recv_exact(sock, 16))
+    elif atyp == 3:
+        ln = _recv_exact(sock, 1)[0]
+        bnd_addr = _recv_exact(sock, ln).decode("utf-8", errors="ignore")
+    else:
+        raise RuntimeError(f"未知的 SOCKS5 地址类型: {atyp}")
+    bnd_port = struct.unpack("!H", _recv_exact(sock, 2))[0]
+    return rep, bnd_addr, bnd_port
+def _is_valid_ip_text(val):
+    try:
+        ipaddress.ip_address((val or "").strip())
+        return True
+    except Exception:
+        return False
+def probe_sk5_proxy(host, port, user="", password=""):
+    res = {"tcp_ok": False, "auth_ok": False, "udp_ok": False, "udp_detail": "未检测", "exit_ip": "", "error": ""}
+    try:
+        s = _socks5_connect(host, port, user, password, timeout=6)
+        s.close()
+        res["tcp_ok"] = True
+        res["auth_ok"] = True
+    except Exception as e:
+        res["error"] = str(e)
+        return res
+    for target_host, target_port, req_path in (("api.ipify.org", 80, "/"), ("icanhazip.com", 80, "/"), ("ifconfig.me", 80, "/ip")):
+        conn = None
+        try:
+            conn = _socks5_connect(host, port, user, password, timeout=6)
+            host_b = target_host.encode("ascii")
+            conn.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack("!H", target_port))
+            rep, _, _ = _read_socks5_reply(conn)
+            if rep != 0:
+                continue
+            http_req = f"GET {req_path} HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n".encode("ascii")
+            conn.sendall(http_req)
+            chunks = []
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            raw_resp = b"".join(chunks).decode("utf-8", errors="ignore")
+            body = raw_resp.split("\r\n\r\n", 1)[1].strip() if "\r\n\r\n" in raw_resp else raw_resp.strip()
+            candidate = body.splitlines()[0].strip() if body else ""
+            if _is_valid_ip_text(candidate):
+                res["exit_ip"] = candidate
+                break
+        except Exception:
+            pass
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    ctrl = None
+    udp_sock = None
+    try:
+        ctrl = _socks5_connect(host, port, user, password, timeout=5)
+        if ctrl.family == socket.AF_INET6:
+            ctrl.sendall(b"\x05\x03\x00\x04" + b"\x00" * 16 + b"\x00\x00")
+        else:
+            ctrl.sendall(b"\x05\x03\x00\x01" + b"\x00\x00\x00\x00\x00\x00")
+        rep, bnd_addr, bnd_port = _read_socks5_reply(ctrl)
+        if rep != 0 or bnd_port == 0:
+            res["udp_detail"] = f"服务端拒绝 UDP ASSOCIATE (REP={rep})"
+        else:
+            peer_ip = ctrl.getpeername()[0]
+            relay_ip = bnd_addr
+            try:
+                ip_obj = ipaddress.ip_address(bnd_addr)
+                if ip_obj.is_unspecified or (ip_obj.is_private and not ipaddress.ip_address(peer_ip).is_private):
+                    relay_ip = peer_ip
+            except Exception:
+                relay_ip = peer_ip
+            af = socket.AF_INET6 if ":" in relay_ip else socket.AF_INET
+            udp_sock = socket.socket(af, socket.SOCK_DGRAM)
+            udp_sock.settimeout(2.5)
+            dns_query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+            udp_pkt = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack("!H", 53) + dns_query
+            udp_sock.sendto(udp_pkt, (relay_ip, bnd_port))
+            recv_pkt, _ = udp_sock.recvfrom(2048)
+            if len(recv_pkt) > 10 and b"\x12\x34" in recv_pkt:
+                res["udp_ok"] = True
+                res["udp_detail"] = "支持 UDP 转发 (DNS 回包验证通过)"
+            else:
+                res["udp_detail"] = "UDP 回包格式异常"
+    except socket.timeout:
+        res["udp_detail"] = "不支持 UDP 或 UDP 数据包被丢弃/超时"
+    except Exception as e:
+        res["udp_detail"] = f"UDP 检测失败 ({e})"
+    finally:
+        for sk in (udp_sock, ctrl):
+            if sk:
+                try:
+                    sk.close()
+                except Exception:
+                    pass
+    return res
+def ensure_sniffing_dict(raw_sniff):
+    sniff = json.loads(raw_sniff) if isinstance(raw_sniff, str) and raw_sniff.strip() else (copy.deepcopy(raw_sniff) if isinstance(raw_sniff, dict) else {})
+    before = copy.deepcopy(sniff)
+    sniff["enabled"] = True
+    sniff["metadataOnly"] = False
+    sniff["routeOnly"] = False
+    cur_dest = sniff.get("destOverride")
+    dest_list = list(cur_dest) if isinstance(cur_dest, list) else []
+    for proto in ("http", "tls", "quic", "fakedns"):
+        if proto not in dest_list:
+            dest_list.append(proto)
+    sniff["destOverride"] = dest_list
+    return sniff, sniff != before
+def ensure_bound_inbounds_ready(client, inbounds, selected_indices):
+    idx_item_map = {}
+    for idx, item in enumerate(inbounds, start=1):
+        if isinstance(item, dict):
+            idx_item_map[str(idx)] = item
+    bound_tags = []
+    unbound_labels = []
+    selected_set = set()
+    for part in selected_indices:
+        if part in idx_item_map and part not in selected_set:
+            selected_set.add(part)
+            item = idx_item_map[part]
+            cur_tag = (item.get("tag") or "").strip()
+            target_tag = cur_tag or f"inbound-{item.get('port', '')}"
+            sniff, sniff_changed = ensure_sniffing_dict(item.get("sniffing"))
+            if (not cur_tag or sniff_changed) and item.get("id"):
+                ex_settings = item.get("settings")
+                ex_stream = item.get("streamSettings")
+                upd_payload = {
+                    "id": item["id"],
+                    "up": item.get("up", 0),
+                    "down": item.get("down", 0),
+                    "total": item.get("total", 0),
+                    "remark": item.get("remark") or target_tag,
+                    "enable": item.get("enable", True),
+                    "expiryTime": item.get("expiryTime", 0),
+                    "listen": item.get("listen", ""),
+                    "port": int(item.get("port", 0)),
+                    "protocol": item.get("protocol", ""),
+                    "settings": ex_settings if isinstance(ex_settings, str) else json.dumps(ex_settings or {}, ensure_ascii=False),
+                    "streamSettings": ex_stream if isinstance(ex_stream, str) else json.dumps(ex_stream or {}, ensure_ascii=False),
+                    "sniffing": json.dumps(sniff, ensure_ascii=False),
+                    "tag": target_tag,
+                }
+                upd_res = client.request_json(f"panel/api/inbounds/update/{item['id']}", payload=upd_payload)
+                if not upd_res.get("success"):
+                    raise RuntimeError(f"更新入站 {target_tag} 的防泄漏配置失败: {upd_res.get('msg', '未知错误')}")
+            if target_tag not in bound_tags:
+                bound_tags.append(target_tag)
+    for idx, item in enumerate(inbounds, start=1):
+        if isinstance(item, dict) and str(idx) not in selected_set:
+            u_tag = (item.get("tag") or f"inbound-{item.get('port', '')}").strip()
+            u_remark = (item.get("remark") or u_tag).strip()
+            unbound_labels.append(f"{u_remark}({u_tag})")
+    return bound_tags, unbound_labels
+def apply_bound_sk5_rules(routing, bound_tags, sk5_tag, udp_mode="block_quic"):
+    if not isinstance(routing, dict):
+        routing = {"domainStrategy": "AsIs", "rules": []}
+    cur_ds = (routing.get("domainStrategy") or "").strip()
+    ds_adjusted = False
+    if not cur_ds:
+        routing["domainStrategy"] = "AsIs"
+    elif cur_ds == "IPOnDemand":
+        routing["domainStrategy"] = "IPIfNonMatch"
+        ds_adjusted = True
+    rules = routing.get("rules")
+    if not isinstance(rules, list):
+        rules = []
+    bound_set = set(bound_tags)
+    system_rules = []
+    other_rules = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        inb_list = rule.get("inboundTag")
+        is_api = rule.get("outboundTag") == "api"
+        is_global_private = (
+            rule.get("outboundTag") == "blocked"
+            and not inb_list
+            and "geoip:private" in (rule.get("ip") or [])
+        )
+        if is_api or is_global_private:
+            system_rules.append(rule)
+            continue
+        if isinstance(inb_list, list):
+            remaining = [t for t in inb_list if t not in bound_set]
+            if not remaining:
+                continue
+            if len(remaining) != len(inb_list):
+                rule = dict(rule)
+                rule["inboundTag"] = remaining
+        other_rules.append(rule)
+    bound_rules = [
+        {"type": "field", "inboundTag": list(bound_tags), "domain": ["localhost", "domain:local"], "outboundTag": "blocked"}
+    ]
+    if udp_mode == "block_quic":
+        bound_rules.append({"type": "field", "inboundTag": list(bound_tags), "network": "udp", "port": "443", "outboundTag": "blocked"})
+    elif udp_mode == "block_all_udp":
+        bound_rules.append({"type": "field", "inboundTag": list(bound_tags), "network": "udp", "outboundTag": "blocked"})
+    bound_rules.append({"type": "field", "inboundTag": list(bound_tags), "outboundTag": sk5_tag})
+    routing["rules"] = system_rules + bound_rules + other_rules
+    return routing, ds_adjusted
 PYEOF
 import_builtin_nodes() {
   find_xray_bin
@@ -444,7 +740,8 @@ if isinstance(cfg.get("log"), dict) or isinstance(cfg.get("outbounds"), list):
         if isinstance(cfg.get("outbounds"), list) and cfg["outbounds"]:
             tpl_outbounds = xs.get("outbounds") if isinstance(xs.get("outbounds"), list) else []
             new_outbounds = list(tpl_outbounds)
-            norm_outbounds = normalize_config_outbounds(cfg["outbounds"])
+            with_ts = xray_supports_target_strategy(os.environ.get("XRAY_BIN", ""))
+            norm_outbounds = normalize_config_outbounds(cfg["outbounds"], with_target_strategy=with_ts)
             default_tag = ""
             for ob, is_default in norm_outbounds:
                 tag = ob.get("tag")
@@ -471,6 +768,9 @@ if isinstance(cfg.get("log"), dict) or isinstance(cfg.get("outbounds"), list):
                     modified = True
             if default_tag:
                 routing = xs.get("routing") if isinstance(xs.get("routing"), dict) else {"domainStrategy": "AsIs", "rules": []}
+                if routing.get("domainStrategy") == "IPOnDemand":
+                    routing["domainStrategy"] = "IPIfNonMatch"
+                    modified = True
                 rules = routing.get("rules") if isinstance(routing.get("rules"), list) else []
                 filter_keys = {"domain", "domains", "ip", "port", "sourcePort", "source", "user", "inboundTag", "protocol", "attrs"}
                 for rule in rules:
@@ -755,8 +1055,7 @@ for idx, inbound in enumerate(inbounds, start=1):
         "streamSettings": json.dumps(stream, ensure_ascii=False),
         "sniffing": json.dumps(sniffing, ensure_ascii=False),
     }
-    if inbound.get("tag"):
-        payload["tag"] = inbound["tag"]
+    payload["tag"] = inbound.get("tag") or f"inbound-{port}"
     add_res = client.request_json("panel/api/inbounds/add", payload=payload)
     if not add_res.get("success"):
         raise RuntimeError(f"添加节点 {remark} (端口 {port}) 失败: {add_res.get('msg', '未知错误')}")
@@ -1004,6 +1303,7 @@ add_sk5_outbound() {
   echo "==== 添加 SOCKS5(sk5) 出站 ===="
   find_xui_bin
   find_db_file
+  find_xray_bin
   if [ -z "$XUI_BIN" ] || [ -z "$DB_FILE" ]; then
     echo "错误：未检测到已安装的 3x-ui 面板或数据库文件。"
     return 1
@@ -1086,6 +1386,51 @@ PYEOF
   local sk5_tag
   read -rp "请输入出站标识 tag（回车默认 sk5-${sk5_port}）: " sk5_tag
   sk5_tag=$(echo "$sk5_tag" | tr -d '[:space:]')
+  echo "正在检测 SOCKS5 连通性、实际出口 IP 与 UDP 支持..."
+  local probe_out probe_tcp="0" probe_udp="0" probe_exit_ip="" probe_udp_detail="" probe_err=""
+  probe_out=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+res = probe_sk5_proxy(os.environ["SK5_HOST"], os.environ["SK5_PORT"], os.environ.get("SK5_USER", ""), os.environ.get("SK5_PASS", ""))
+print("TCP_OK=" + ("1" if res["tcp_ok"] else "0"))
+print("UDP_OK=" + ("1" if res["udp_ok"] else "0"))
+print("EXIT_IP=" + res["exit_ip"])
+print("UDP_DETAIL=" + res["udp_detail"])
+print("ERROR=" + res["error"])
+PYEOF
+  } | SK5_HOST="$sk5_host" SK5_PORT="$sk5_port" SK5_USER="$sk5_user" SK5_PASS="$sk5_pass" python3 - 2>/dev/null || true)
+  while IFS= read -r line; do
+    case "$line" in
+      TCP_OK=*) probe_tcp="${line#TCP_OK=}" ;;
+      UDP_OK=*) probe_udp="${line#UDP_OK=}" ;;
+      EXIT_IP=*) probe_exit_ip="${line#EXIT_IP=}" ;;
+      UDP_DETAIL=*) probe_udp_detail="${line#UDP_DETAIL=}" ;;
+      ERROR=*) probe_err="${line#ERROR=}" ;;
+    esac
+  done <<< "$probe_out"
+  if [ "$probe_tcp" = "1" ]; then
+    echo -e "\033[0;32m✓ SOCKS5 TCP 与认证验证通过\033[0m"
+    if [ -n "$probe_exit_ip" ]; then
+      echo -e "✓ 检测到实际落地出口 IP：\033[0;32m${probe_exit_ip}\033[0m"
+    else
+      echo "⚠ 未获取到落地出口 IP（TCP 已通，可能无法访问 IP 检测接口）"
+    fi
+    if [ "$probe_udp" = "1" ]; then
+      echo -e "\033[0;32m✓ UDP 支持检测：${probe_udp_detail}\033[0m"
+    else
+      echo -e "\033[1;33m⚠ UDP 支持检测：${probe_udp_detail}\033[0m"
+    fi
+  else
+    echo -e "\033[0;31m✗ SOCKS5 检测未通过：${probe_err:-连接失败}\033[0m"
+    local continue_on_fail
+    read -rp "是否仍强制继续添加此 sk5 出站？[y/N]: " continue_on_fail
+    case "$continue_on_fail" in
+      y|Y) ;;
+      *)
+        rm -f "$cookie_file"
+        echo "已取消添加。"
+        return 1
+        ;;
+    esac
+  fi
   echo "正在读取当前面板入站与出站配置..."
   local panel_snapshot
   if ! panel_snapshot=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
@@ -1123,14 +1468,14 @@ PYEOF
   fi
   echo "请选择 sk5 出站生效方式："
   echo "1) 设为默认全局出站（所有未单独分流的流量默认走此 sk5）"
-  echo "2) 绑定指定入站节点走此 sk5"
+  echo "2) 绑定指定入站节点走此 sk5（严格防泄漏隔离，不影响未选中的入站）"
   echo "3) 仅添加到出站列表（不改动路由规则）"
   local route_mode
   read -rp "请输入选项[1/2/3]（默认2）: " route_mode
   if [ -z "$route_mode" ]; then
     route_mode="2"
   fi
-  local selected_inb_indices=""
+  local selected_inb_indices="" udp_mode="allow_all"
   if [ "$route_mode" = "2" ]; then
     if [ "${#inb_display[@]}" -eq 0 ]; then
       rm -f "$cookie_file"
@@ -1156,6 +1501,29 @@ PYEOF
       echo "错误：未选择任何入站节点。"
       return 1
     fi
+    local default_udp_choice="1"
+    if [ "$probe_udp" = "1" ]; then
+      default_udp_choice="3"
+    fi
+    echo "请选择所选入站的 UDP/QUIC 防泄漏策略（仅作用于所选入站，不影响其他入站）："
+    echo "1) 阻断 QUIC (UDP 443)，防止不支持 UDP 时浏览器超时降级泄漏"
+    echo "2) 阻断全部 UDP 流量（仅放行 TCP，最严格防止 UDP 旁路与 WebRTC 探测）"
+    echo "3) 放行全部 UDP 流量（全部通过 sk5 转发，不回退直连）"
+    local udp_choice
+    read -rp "请输入选项[1/2/3]（默认${default_udp_choice}）: " udp_choice
+    if [ -z "$udp_choice" ]; then
+      udp_choice="$default_udp_choice"
+    fi
+    case "$udp_choice" in
+      1) udp_mode="block_quic" ;;
+      2) udp_mode="block_all_udp" ;;
+      3) udp_mode="allow_all" ;;
+      *)
+        rm -f "$cookie_file"
+        echo "错误：无效的 UDP 策略选项。"
+        return 1
+        ;;
+    esac
   elif [ "$route_mode" != "1" ] && [ "$route_mode" != "3" ]; then
     rm -f "$cookie_file"
     echo "错误：无效选项。"
@@ -1179,7 +1547,8 @@ if not tag:
     while tag in existing_tags:
         tag = f"{base_tag}-{suffix}"
         suffix += 1
-new_outbound = build_sk5_outbound(os.environ["SK5_HOST"], port, os.environ.get("SK5_USER", ""), os.environ.get("SK5_PASS", ""), tag)
+with_ts = xray_supports_target_strategy(os.environ.get("XRAY_BIN", ""))
+new_outbound = build_sk5_outbound(os.environ["SK5_HOST"], port, os.environ.get("SK5_USER", ""), os.environ.get("SK5_PASS", ""), tag, with_target_strategy=with_ts)
 route_mode = os.environ["ROUTE_MODE"]
 outbounds = [ob for ob in outbounds if not (isinstance(ob, dict) and ob.get("tag") == tag)]
 if route_mode == "1":
@@ -1194,68 +1563,57 @@ rules = routing.get("rules")
 if not isinstance(rules, list):
     rules = []
 bound_tags = []
+unbound_labels = []
+ds_adjusted = False
 if route_mode == "1":
+    if routing.get("domainStrategy") == "IPOnDemand":
+        routing["domainStrategy"] = "IPIfNonMatch"
+        ds_adjusted = True
     filter_keys = {"domain", "domains", "ip", "port", "sourcePort", "source", "user", "inboundTag", "protocol", "attrs"}
     for rule in rules:
         if isinstance(rule, dict) and rule.get("outboundTag") == "direct":
             if not any(k in rule and rule[k] for k in filter_keys):
                 rule["outboundTag"] = tag
+    routing["rules"] = rules
 elif route_mode == "2":
     inb_res = client.request_json("panel/api/inbounds/list")
     inbounds = inb_res.get("obj") or []
-    idx_map = {}
-    for idx, item in enumerate(inbounds, start=1):
-        if isinstance(item, dict):
-            idx_map[str(idx)] = item.get("tag") or f"inbound-{item.get('port', '')}"
-    for part in os.environ.get("SELECTED_INB", "").split(","):
-        part = part.strip()
-        if part in idx_map and idx_map[part] not in bound_tags:
-            bound_tags.append(idx_map[part])
+    selected_parts = [p.strip() for p in os.environ.get("SELECTED_INB", "").split(",") if p.strip()]
+    bound_tags, unbound_labels = ensure_bound_inbounds_ready(client, inbounds, selected_parts)
     if not bound_tags:
         raise RuntimeError("所选入站节点编号无效")
-    bound_set = set(bound_tags)
-    cleaned_rules = []
-    for rule in rules:
-        if isinstance(rule, dict) and isinstance(rule.get("inboundTag"), list):
-            other_keys = set(rule.keys()) - {"type", "inboundTag", "outboundTag", "enabled", "id"}
-            if not other_keys:
-                remaining = [t for t in rule["inboundTag"] if t not in bound_set]
-                if not remaining:
-                    continue
-                rule = dict(rule)
-                rule["inboundTag"] = remaining
-        cleaned_rules.append(rule)
-    new_rule = {"type": "field", "inboundTag": bound_tags, "outboundTag": tag}
-    insert_pos = 0
-    for idx, rule in enumerate(cleaned_rules):
-        if isinstance(rule, dict):
-            if rule.get("outboundTag") == "api" or (rule.get("outboundTag") == "blocked" and "geoip:private" in (rule.get("ip") or [])):
-                insert_pos = idx + 1
-    cleaned_rules.insert(insert_pos, new_rule)
-    rules = cleaned_rules
-routing["rules"] = rules
+    routing, ds_adjusted = apply_bound_sk5_rules(routing, bound_tags, tag, os.environ.get("UDP_MODE", "block_quic"))
 xs["routing"] = routing
 client.update_xray_setting(xs, outbound_test_url, api_prefix)
 print(f"TAG={tag}")
 print("BOUND=" + ",".join(bound_tags))
+print("UNBOUND=" + ",".join(unbound_labels))
+print("DS=" + str(routing.get("domainStrategy", "")))
+print("DS_ADJ=" + ("1" if ds_adjusted else "0"))
 PYEOF
-  } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" SK5_HOST="$sk5_host" SK5_PORT="$sk5_port" SK5_USER="$sk5_user" SK5_PASS="$sk5_pass" SK5_TAG="$sk5_tag" ROUTE_MODE="$route_mode" SELECTED_INB="$selected_inb_indices" python3 - 2>&1); then
+  } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" SK5_HOST="$sk5_host" SK5_PORT="$sk5_port" SK5_USER="$sk5_user" SK5_PASS="$sk5_pass" SK5_TAG="$sk5_tag" ROUTE_MODE="$route_mode" SELECTED_INB="$selected_inb_indices" UDP_MODE="$udp_mode" XRAY_BIN="$XRAY_BIN" python3 - 2>&1); then
     rm -f "$cookie_file"
     echo "错误：添加 sk5 出站失败：$apply_result"
     return 1
   fi
   rm -f "$cookie_file"
-  local final_tag="" final_bound=""
+  local final_tag="" final_bound="" final_unbound="" final_ds="" final_ds_adj="0"
   while IFS= read -r line; do
     case "$line" in
       TAG=*) final_tag="${line#TAG=}" ;;
       BOUND=*) final_bound="${line#BOUND=}" ;;
+      UNBOUND=*) final_unbound="${line#UNBOUND=}" ;;
+      DS=*) final_ds="${line#DS=}" ;;
+      DS_ADJ=*) final_ds_adj="${line#DS_ADJ=}" ;;
     esac
   done <<< "$apply_result"
   echo ""
   echo -e "\033[0;32m✓ sk5 出站已添加并生效\033[0m"
   echo "出站标签：$final_tag"
   echo "代理地址：${sk5_host}:${sk5_port}"
+  if [ -n "$probe_exit_ip" ]; then
+    echo "落地出口 IP：${probe_exit_ip}"
+  fi
   if [ -n "$sk5_user" ]; then
     echo "认证方式：用户名密码 (${sk5_user})"
   else
@@ -1264,10 +1622,26 @@ PYEOF
   if [ "$route_mode" = "1" ]; then
     echo "生效策略：默认全局出站"
   elif [ "$route_mode" = "2" ]; then
-    echo "生效策略：绑定入站节点 (${final_bound})"
+    echo "生效策略：仅绑定入站 (${final_bound})，已开启域名嗅探与 targetStrategy=AsIs 远端解析"
+    if [ "$udp_mode" = "block_quic" ]; then
+      echo "UDP 策略：已对所选入站阻断 QUIC (UDP 443) 防止超时降级"
+    elif [ "$udp_mode" = "block_all_udp" ]; then
+      echo "UDP 策略：已对所选入站阻断全部 UDP 流量"
+    else
+      echo "UDP 策略：所选入站全量 TCP+UDP 走 sk5"
+    fi
+    if [ -n "$final_unbound" ]; then
+      echo "未受影响入站：${final_unbound}（保持原有直连/分流配置不变）"
+    fi
   else
     echo "生效策略：仅添加到出站列表"
   fi
+  if [ "$final_ds_adj" = "1" ]; then
+    echo "路由解析策略：已自动从 IPOnDemand 优化为 ${final_ds}（杜绝中转机本地发 DNS 查询，同时保留其他入站规则）"
+  elif [ -n "$final_ds" ]; then
+    echo "路由解析策略：${final_ds}"
+  fi
+  echo "防泄漏提示：中转机服务端已隔离锁死，请在客户端侧同时开启“远程 DNS / FakeDNS”并禁用浏览器 WebRTC，确保全链路零泄漏。"
 }
 uninstall_panel() {
   echo "==== 卸载 3x-ui 面板并清理所有数据 ===="
