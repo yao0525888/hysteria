@@ -21,7 +21,7 @@ read -r -d '' DEFAULT_CONFIG_JSON << 'JSONEOF' || true
       "settings": {
         "clients": [
           {
-            "id": "9e264d67-fe47-4d2f-b55e-631a12e46a30",
+            "id": "9e264d67-fe47-4d2f-b55e-731a12e46a30",
             "flow": "xtls-rprx-vision"
           }
         ],
