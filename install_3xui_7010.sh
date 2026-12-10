@@ -706,6 +706,64 @@ def apply_bound_sk5_rules(routing, bound_tags, sk5_tag, udp_mode="block_quic"):
     bound_rules.append({"type": "field", "inboundTag": list(bound_tags), "outboundTag": sk5_tag})
     routing["rules"] = system_rules + bound_rules + other_rules
     return routing, ds_adjusted
+def _socks_outbound_addr_port(ob):
+    if not isinstance(ob, dict) or ob.get("protocol") != "socks":
+        return None
+    servers = (ob.get("settings") or {}).get("servers") or []
+    if not servers or not isinstance(servers[0], dict):
+        return None
+    addr = str(servers[0].get("address", "")).strip().lower()
+    try:
+        port = int(servers[0].get("port", 0))
+    except Exception:
+        return None
+    if not addr or port <= 0:
+        return None
+    return (addr, port)
+def upsert_sk5_outbound(outbounds, host, port, user="", password="", requested_tag="", with_target_strategy=True, insert_front=False):
+    if not isinstance(outbounds, list):
+        outbounds = []
+    target_key = (str(host).strip().lower(), int(port))
+    same_addr_tags = []
+    for ob in outbounds:
+        if _socks_outbound_addr_port(ob) == target_key and ob.get("tag"):
+            same_addr_tags.append(str(ob["tag"]))
+    req_tag = (requested_tag or "").strip()
+    base_tag = f"sk5-{int(port)}"
+    if req_tag:
+        final_tag = req_tag
+    elif same_addr_tags:
+        final_tag = base_tag if base_tag in same_addr_tags else same_addr_tags[0]
+    else:
+        existing_tags = {ob.get("tag") for ob in outbounds if isinstance(ob, dict) and ob.get("tag")}
+        final_tag = base_tag
+        suffix = 2
+        while final_tag in existing_tags:
+            final_tag = f"{base_tag}-{suffix}"
+            suffix += 1
+    replaced_tags = set(same_addr_tags)
+    replaced_tags.add(final_tag)
+    new_ob = build_sk5_outbound(host, port, user, password, final_tag, with_target_strategy=with_target_strategy)
+    new_outbounds = []
+    replaced_pos = None
+    for ob in outbounds:
+        if not isinstance(ob, dict):
+            new_outbounds.append(ob)
+            continue
+        ob_tag = ob.get("tag")
+        if (ob_tag in replaced_tags) or (_socks_outbound_addr_port(ob) == target_key):
+            if replaced_pos is None:
+                replaced_pos = len(new_outbounds)
+            continue
+        new_outbounds.append(ob)
+    if insert_front:
+        new_outbounds.insert(0, new_ob)
+    elif replaced_pos is not None:
+        new_outbounds.insert(replaced_pos, new_ob)
+    else:
+        new_outbounds.append(new_ob)
+    removed_tags = [t for t in replaced_tags if t != final_tag]
+    return new_outbounds, final_tag, removed_tags, bool(same_addr_tags or final_tag in replaced_tags and replaced_pos is not None)
 PYEOF
 import_builtin_nodes() {
   find_xray_bin
@@ -1537,24 +1595,20 @@ xs, outbound_test_url, api_prefix = client.get_xray_setting()
 outbounds = xs.get("outbounds")
 if not isinstance(outbounds, list):
     outbounds = []
-existing_tags = {ob.get("tag") for ob in outbounds if isinstance(ob, dict) and ob.get("tag")}
-tag = os.environ.get("SK5_TAG", "").strip()
+req_tag = os.environ.get("SK5_TAG", "").strip()
 port = int(os.environ["SK5_PORT"])
-if not tag:
-    base_tag = f"sk5-{port}"
-    tag = base_tag
-    suffix = 2
-    while tag in existing_tags:
-        tag = f"{base_tag}-{suffix}"
-        suffix += 1
-with_ts = xray_supports_target_strategy(os.environ.get("XRAY_BIN", ""))
-new_outbound = build_sk5_outbound(os.environ["SK5_HOST"], port, os.environ.get("SK5_USER", ""), os.environ.get("SK5_PASS", ""), tag, with_target_strategy=with_ts)
 route_mode = os.environ["ROUTE_MODE"]
-outbounds = [ob for ob in outbounds if not (isinstance(ob, dict) and ob.get("tag") == tag)]
-if route_mode == "1":
-    outbounds.insert(0, new_outbound)
-else:
-    outbounds.append(new_outbound)
+with_ts = xray_supports_target_strategy(os.environ.get("XRAY_BIN", ""))
+outbounds, tag, removed_tags, overwritten = upsert_sk5_outbound(
+    outbounds,
+    os.environ["SK5_HOST"],
+    port,
+    os.environ.get("SK5_USER", ""),
+    os.environ.get("SK5_PASS", ""),
+    req_tag,
+    with_target_strategy=with_ts,
+    insert_front=(route_mode == "1"),
+)
 xs["outbounds"] = outbounds
 routing = xs.get("routing")
 if not isinstance(routing, dict):
@@ -1562,6 +1616,11 @@ if not isinstance(routing, dict):
 rules = routing.get("rules")
 if not isinstance(rules, list):
     rules = []
+if removed_tags:
+    removed_set = set(removed_tags)
+    for rule in rules:
+        if isinstance(rule, dict) and rule.get("outboundTag") in removed_set:
+            rule["outboundTag"] = tag
 bound_tags = []
 unbound_labels = []
 ds_adjusted = False
@@ -1590,6 +1649,8 @@ print("BOUND=" + ",".join(bound_tags))
 print("UNBOUND=" + ",".join(unbound_labels))
 print("DS=" + str(routing.get("domainStrategy", "")))
 print("DS_ADJ=" + ("1" if ds_adjusted else "0"))
+print("OVERWRITTEN=" + ("1" if overwritten else "0"))
+print("MERGED=" + ",".join(removed_tags))
 PYEOF
   } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" SK5_HOST="$sk5_host" SK5_PORT="$sk5_port" SK5_USER="$sk5_user" SK5_PASS="$sk5_pass" SK5_TAG="$sk5_tag" ROUTE_MODE="$route_mode" SELECTED_INB="$selected_inb_indices" UDP_MODE="$udp_mode" XRAY_BIN="$XRAY_BIN" python3 - 2>&1); then
     rm -f "$cookie_file"
@@ -1597,7 +1658,7 @@ PYEOF
     return 1
   fi
   rm -f "$cookie_file"
-  local final_tag="" final_bound="" final_unbound="" final_ds="" final_ds_adj="0"
+  local final_tag="" final_bound="" final_unbound="" final_ds="" final_ds_adj="0" final_overwritten="0" final_merged=""
   while IFS= read -r line; do
     case "$line" in
       TAG=*) final_tag="${line#TAG=}" ;;
@@ -1605,11 +1666,20 @@ PYEOF
       UNBOUND=*) final_unbound="${line#UNBOUND=}" ;;
       DS=*) final_ds="${line#DS=}" ;;
       DS_ADJ=*) final_ds_adj="${line#DS_ADJ=}" ;;
+      OVERWRITTEN=*) final_overwritten="${line#OVERWRITTEN=}" ;;
+      MERGED=*) final_merged="${line#MERGED=}" ;;
     esac
   done <<< "$apply_result"
   echo ""
-  echo -e "\033[0;32m✓ sk5 出站已添加并生效\033[0m"
+  if [ "$final_overwritten" = "1" ]; then
+    echo -e "\033[0;32m✓ 同出站已覆盖更新并生效\033[0m"
+  else
+    echo -e "\033[0;32m✓ sk5 出站已添加并生效\033[0m"
+  fi
   echo "出站标签：$final_tag"
+  if [ -n "$final_merged" ]; then
+    echo "已合并清理重复出站：$final_merged"
+  fi
   echo "代理地址：${sk5_host}:${sk5_port}"
   if [ -n "$probe_exit_ip" ]; then
     echo "落地出口 IP：${probe_exit_ip}"
