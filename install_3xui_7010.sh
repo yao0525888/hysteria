@@ -764,6 +764,174 @@ def upsert_sk5_outbound(outbounds, host, port, user="", password="", requested_t
         new_outbounds.append(new_ob)
     removed_tags = [t for t in replaced_tags if t != final_tag]
     return new_outbounds, final_tag, removed_tags, bool(same_addr_tags or final_tag in replaced_tags and replaced_pos is not None)
+def _restore_direct_default(xs, target_tag):
+    outbounds = xs.get("outbounds")
+    if not isinstance(outbounds, list):
+        return
+    has_target_first = bool(outbounds and isinstance(outbounds[0], dict) and outbounds[0].get("tag") == target_tag)
+    if has_target_first:
+        direct_idx = None
+        for idx, ob in enumerate(outbounds):
+            if isinstance(ob, dict) and (ob.get("tag") == "direct" or ob.get("protocol") == "freedom") and ob.get("tag") != target_tag:
+                direct_idx = idx
+                break
+        if direct_idx is not None:
+            direct_ob = outbounds.pop(direct_idx)
+            outbounds.insert(0, direct_ob)
+    routing = xs.get("routing")
+    if isinstance(routing, dict) and isinstance(routing.get("rules"), list):
+        filter_keys = {"domain", "domains", "ip", "port", "sourcePort", "source", "user", "inboundTag", "protocol", "attrs"}
+        for rule in routing["rules"]:
+            if isinstance(rule, dict) and rule.get("outboundTag") == target_tag:
+                if not any(k in rule and rule[k] for k in filter_keys):
+                    rule["outboundTag"] = "direct"
+def _is_bound_aux_block_rule(rule):
+    if not isinstance(rule, dict) or rule.get("outboundTag") != "blocked":
+        return False
+    if not isinstance(rule.get("inboundTag"), list):
+        return False
+    if rule.get("domain") == ["localhost", "domain:local"]:
+        return True
+    if rule.get("network") == "udp":
+        return True
+    return False
+def unbind_sk5_rules(routing, target_tag, target_inbounds=None):
+    if not isinstance(routing, dict):
+        return routing
+    rules = routing.get("rules")
+    if not isinstance(rules, list):
+        return routing
+    target_set = set(target_inbounds) if target_inbounds is not None else None
+    affected_inbounds = set()
+    kept_after_direct = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            kept_after_direct.append(rule)
+            continue
+        if rule.get("outboundTag") == target_tag:
+            inb_list = rule.get("inboundTag")
+            if isinstance(inb_list, list):
+                if target_set is None:
+                    affected_inbounds.update(inb_list)
+                    continue
+                remaining = [t for t in inb_list if t not in target_set]
+                affected_inbounds.update([t for t in inb_list if t in target_set])
+                if not remaining:
+                    continue
+                new_rule = dict(rule)
+                new_rule["inboundTag"] = remaining
+                kept_after_direct.append(new_rule)
+                continue
+            elif target_set is None:
+                filter_keys = {"domain", "domains", "ip", "port", "sourcePort", "source", "user", "inboundTag", "protocol", "attrs"}
+                if not any(k in rule and rule[k] for k in filter_keys):
+                    new_rule = dict(rule)
+                    new_rule["outboundTag"] = "direct"
+                    kept_after_direct.append(new_rule)
+                    continue
+        kept_after_direct.append(rule)
+    still_bound = set()
+    for rule in kept_after_direct:
+        if isinstance(rule, dict) and isinstance(rule.get("inboundTag"), list) and not _is_bound_aux_block_rule(rule):
+            if rule.get("outboundTag") not in ("api", "blocked", "direct"):
+                still_bound.update(rule["inboundTag"])
+    clean_tags = affected_inbounds - still_bound
+    if not clean_tags:
+        routing["rules"] = kept_after_direct
+        return routing
+    final_rules = []
+    for rule in kept_after_direct:
+        if _is_bound_aux_block_rule(rule):
+            inb_list = rule.get("inboundTag") or []
+            remaining = [t for t in inb_list if t not in clean_tags]
+            if not remaining:
+                continue
+            if len(remaining) != len(inb_list):
+                rule = dict(rule)
+                rule["inboundTag"] = remaining
+        final_rules.append(rule)
+    routing["rules"] = final_rules
+    return routing
+def delete_sk5_outbound(xs, target_tag):
+    _restore_direct_default(xs, target_tag)
+    routing = xs.get("routing")
+    if isinstance(routing, dict):
+        unbind_sk5_rules(routing, target_tag)
+    outbounds = xs.get("outbounds")
+    if isinstance(outbounds, list):
+        outbounds = [ob for ob in outbounds if not (isinstance(ob, dict) and ob.get("tag") == target_tag)]
+        if outbounds and isinstance(outbounds[0], dict) and outbounds[0].get("tag") == "blocked":
+            for idx, ob in enumerate(outbounds):
+                if isinstance(ob, dict) and (ob.get("tag") == "direct" or ob.get("protocol") == "freedom"):
+                    outbounds.insert(0, outbounds.pop(idx))
+                    break
+        xs["outbounds"] = outbounds
+    return xs
+def list_sk5_outbounds_status(xs, inbounds=None):
+    outbounds = xs.get("outbounds") if isinstance(xs.get("outbounds"), list) else []
+    routing = xs.get("routing") if isinstance(xs.get("routing"), dict) else {}
+    rules = routing.get("rules") if isinstance(routing.get("rules"), list) else []
+    filter_keys = {"domain", "domains", "ip", "port", "sourcePort", "source", "user", "inboundTag", "protocol", "attrs"}
+    default_global_tag = outbounds[0].get("tag", "") if outbounds and isinstance(outbounds[0], dict) else ""
+    bound_by_tag = {}
+    global_tags = set()
+    udp_blocks_by_inb = {}
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        ob_tag = rule.get("outboundTag", "")
+        inb_list = rule.get("inboundTag")
+        if _is_bound_aux_block_rule(rule) and rule.get("network") == "udp":
+            mode = "阻断QUIC(UDP443)" if str(rule.get("port", "")) == "443" else "阻断全部UDP"
+            for t in (inb_list or []):
+                if mode == "阻断全部UDP" or t not in udp_blocks_by_inb:
+                    udp_blocks_by_inb[t] = mode
+        if isinstance(inb_list, list) and ob_tag and ob_tag not in ("api", "blocked", "direct"):
+            lst = bound_by_tag.setdefault(ob_tag, [])
+            for t in inb_list:
+                if t not in lst:
+                    lst.append(t)
+        elif ob_tag and not any(k in rule and rule[k] for k in filter_keys):
+            global_tags.add(ob_tag)
+    all_bound_inbs = set()
+    for lst in bound_by_tag.values():
+        all_bound_inbs.update(lst)
+    unbound_inbs = []
+    for item in (inbounds or []):
+        if isinstance(item, dict):
+            t = (item.get("tag") or f"inbound-{item.get('port', '')}").strip()
+            if t and t not in all_bound_inbs:
+                unbound_inbs.append(f"{t}({item.get('protocol', '')}:{item.get('port', '')})")
+    items = []
+    for ob in outbounds:
+        if not isinstance(ob, dict) or ob.get("protocol") != "socks":
+            continue
+        tag = str(ob.get("tag") or "")
+        servers = (ob.get("settings") or {}).get("servers") or []
+        srv = servers[0] if servers and isinstance(servers[0], dict) else {}
+        host = str(srv.get("address", ""))
+        port = str(srv.get("port", ""))
+        users = srv.get("users") or []
+        user = str(users[0].get("user", "")) if users and isinstance(users[0], dict) else ""
+        password = str(users[0].get("pass", "")) if users and isinstance(users[0], dict) else ""
+        b_list = bound_by_tag.get(tag, [])
+        udp_desc = "放行UDP"
+        if b_list:
+            modes = {udp_blocks_by_inb.get(t, "放行UDP") for t in b_list}
+            udp_desc = "/".join(sorted(modes))
+        is_global = (tag == default_global_tag) or (tag in global_tags)
+        items.append({
+            "tag": tag,
+            "host": host,
+            "port": port,
+            "user": user,
+            "password": password,
+            "is_global": is_global,
+            "bound_inbounds": b_list,
+            "udp_desc": udp_desc,
+        })
+    ds = str(routing.get("domainStrategy") or "AsIs")
+    return items, unbound_inbs, ds
 PYEOF
 import_builtin_nodes() {
   find_xray_bin
@@ -1357,8 +1525,8 @@ raise SystemExit(1)
 PYEOF
   } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" TRY_USER="$try_user" TRY_PASS="$try_pass" python3 - >/dev/null 2>&1
 }
-add_sk5_outbound() {
-  echo "==== 添加 SOCKS5(sk5) 出站 ===="
+prepare_panel_session() {
+  SESSION_COOKIE_FILE=""
   find_xui_bin
   find_db_file
   find_xray_bin
@@ -1397,6 +1565,41 @@ add_sk5_outbound() {
       return 1
     fi
   fi
+  SESSION_COOKIE_FILE="$cookie_file"
+  return 0
+}
+select_udp_mode_prompt() {
+  local probe_udp_flag="${1:-0}"
+  local default_udp_choice="1"
+  if [ "$probe_udp_flag" = "1" ]; then
+    default_udp_choice="3"
+  fi
+  echo "请选择所选入站的 UDP/QUIC 防泄漏策略（仅作用于所选入站，不影响其他入站）："
+  echo "1) 阻断 QUIC (UDP 443)，防止不支持 UDP 时浏览器超时降级泄漏"
+  echo "2) 阻断全部 UDP 流量（仅放行 TCP，最严格防止 UDP 旁路与 WebRTC 探测）"
+  echo "3) 放行全部 UDP 流量（全部通过 sk5 转发，不回退直连）"
+  local udp_choice
+  read -rp "请输入选项[1/2/3]（默认${default_udp_choice}）: " udp_choice
+  if [ -z "$udp_choice" ]; then
+    udp_choice="$default_udp_choice"
+  fi
+  case "$udp_choice" in
+    1) SELECTED_UDP_MODE="block_quic" ;;
+    2) SELECTED_UDP_MODE="block_all_udp" ;;
+    3) SELECTED_UDP_MODE="allow_all" ;;
+    *)
+      echo "错误：无效的 UDP 策略选项。"
+      return 1
+      ;;
+  esac
+  return 0
+}
+add_sk5_outbound() {
+  echo "==== 添加 SOCKS5(sk5) 出站 ===="
+  if ! prepare_panel_session; then
+    return 1
+  fi
+  local cookie_file="$SESSION_COOKIE_FILE"
   local raw_sk5_input
   read -rp "请输入 sk5 地址（支持 ip:port:user:pass / socks5://... / user:pass@ip:port / ip）: " raw_sk5_input
   raw_sk5_input=$(echo "$raw_sk5_input" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
@@ -1559,29 +1762,11 @@ PYEOF
       echo "错误：未选择任何入站节点。"
       return 1
     fi
-    local default_udp_choice="1"
-    if [ "$probe_udp" = "1" ]; then
-      default_udp_choice="3"
+    if ! select_udp_mode_prompt "$probe_udp"; then
+      rm -f "$cookie_file"
+      return 1
     fi
-    echo "请选择所选入站的 UDP/QUIC 防泄漏策略（仅作用于所选入站，不影响其他入站）："
-    echo "1) 阻断 QUIC (UDP 443)，防止不支持 UDP 时浏览器超时降级泄漏"
-    echo "2) 阻断全部 UDP 流量（仅放行 TCP，最严格防止 UDP 旁路与 WebRTC 探测）"
-    echo "3) 放行全部 UDP 流量（全部通过 sk5 转发，不回退直连）"
-    local udp_choice
-    read -rp "请输入选项[1/2/3]（默认${default_udp_choice}）: " udp_choice
-    if [ -z "$udp_choice" ]; then
-      udp_choice="$default_udp_choice"
-    fi
-    case "$udp_choice" in
-      1) udp_mode="block_quic" ;;
-      2) udp_mode="block_all_udp" ;;
-      3) udp_mode="allow_all" ;;
-      *)
-        rm -f "$cookie_file"
-        echo "错误：无效的 UDP 策略选项。"
-        return 1
-        ;;
-    esac
+    udp_mode="$SELECTED_UDP_MODE"
   elif [ "$route_mode" != "1" ] && [ "$route_mode" != "3" ]; then
     rm -f "$cookie_file"
     echo "错误：无效选项。"
@@ -1713,6 +1898,269 @@ PYEOF
   fi
   echo "防泄漏提示：中转机服务端已隔离锁死，请在客户端侧同时开启“远程 DNS / FakeDNS”并禁用浏览器 WebRTC，确保全链路零泄漏。"
 }
+manage_sk5_outbounds() {
+  if ! prepare_panel_session; then
+    return 1
+  fi
+  local cookie_file="$SESSION_COOKIE_FILE"
+  while true; do
+    echo ""
+    echo "==== SOCKS5(sk5) 出站管理 ===="
+    local status_out
+    if ! status_out=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+client = PanelClient(os.environ["PANEL_BASE_URL"], os.environ["COOKIE_FILE"])
+client.fetch_csrf()
+inb_res = client.request_json("panel/api/inbounds/list")
+inbounds = inb_res.get("obj") or []
+xs, _, _ = client.get_xray_setting()
+items, unbound_inbs, ds = list_sk5_outbounds_status(xs, inbounds)
+print("DS=" + ds)
+print("UNBOUND=" + (", ".join(unbound_inbs) if unbound_inbs else "无"))
+for idx, item in enumerate(items, start=1):
+    auth_txt = f"认证:{item['user']}" if item["user"] else "无认证"
+    roles = []
+    if item["is_global"]:
+        roles.append("默认全局")
+    if item["bound_inbounds"]:
+        roles.append("绑定入站:" + ",".join(item["bound_inbounds"]) + f"[{item['udp_desc']}]")
+    if not roles:
+        roles.append("仅在出站列表(未绑定路由)")
+    role_txt = " | ".join(roles)
+    print(f"SK5={idx}|{item['tag']}|{item['host']}|{item['port']}|{item['user']}|{item['password']}|{auth_txt}|{role_txt}")
+for idx, item in enumerate(inbounds, start=1):
+    if isinstance(item, dict):
+        i_tag = item.get("tag") or f"inbound-{item.get('port', '')}"
+        i_remark = item.get("remark") or i_tag
+        print(f"INB={idx}|{i_tag}|{i_remark}|{item.get('protocol', '')}|{item.get('port', '')}")
+PYEOF
+    } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" python3 - 2>&1); then
+      echo "错误：读取 sk5 出站状态失败：$status_out"
+      rm -f "$cookie_file"
+      return 1
+    fi
+    local cur_ds="" cur_unbound=""
+    local -a sk5_rows=() inb_rows=()
+    while IFS= read -r line; do
+      case "$line" in
+        DS=*) cur_ds="${line#DS=}" ;;
+        UNBOUND=*) cur_unbound="${line#UNBOUND=}" ;;
+        SK5=*) sk5_rows+=("${line#SK5=}") ;;
+        INB=*) inb_rows+=("${line#INB=}") ;;
+      esac
+    done <<< "$status_out"
+    echo "路由策略：${cur_ds} | 未绑定任何 sk5 的入站：${cur_unbound}"
+    if [ "${#sk5_rows[@]}" -eq 0 ]; then
+      echo "当前暂无已配置的 sk5 出站。"
+    else
+      echo "当前 sk5 出站列表："
+      for row in "${sk5_rows[@]}"; do
+        IFS='|' read -r s_idx s_tag s_host s_port s_user s_pass s_auth s_role <<< "$row"
+        echo "${s_idx}) [${s_tag}] ${s_host}:${s_port} (${s_auth}) | ${s_role}"
+      done
+    fi
+    echo ""
+    echo "1) 添加 / 覆盖 sk5 出站"
+    echo "2) 检测指定 sk5 连通性、落地 IP 与 UDP 支持"
+    echo "3) 修改指定 sk5 的入站绑定 / UDP 防泄漏策略"
+    echo "4) 解绑指定 sk5 的入站规则（保留出站，不影响其他入站）"
+    echo "5) 删除指定 sk5 出站（自动清理关联隔离规则）"
+    echo "6) 刷新列表"
+    echo "0) 退出"
+    local m_choice
+    read -rp "请输入管理选项[1-6/0]: " m_choice
+    case "$m_choice" in
+      1)
+        add_sk5_outbound || true
+        ;;
+      2|3|4|5)
+        if [ "${#sk5_rows[@]}" -eq 0 ]; then
+          echo "当前没有可操作的 sk5 出站，请先添加。"
+          continue
+        fi
+        local target_idx=""
+        if [ "${#sk5_rows[@]}" -eq 1 ]; then
+          read -rp "请输入要操作的 sk5 编号（回车默认1）: " target_idx
+          if [ -z "$target_idx" ]; then
+            target_idx="1"
+          fi
+        else
+          read -rp "请输入要操作的 sk5 编号 (1-${#sk5_rows[@]}): " target_idx
+        fi
+        target_idx=$(echo "$target_idx" | tr -d '[:space:]')
+        if ! [[ "$target_idx" =~ ^[0-9]+$ ]] || [ "$target_idx" -lt 1 ] || [ "$target_idx" -gt "${#sk5_rows[@]}" ]; then
+          echo "错误：无效的 sk5 编号。"
+          continue
+        fi
+        local sel_row="${sk5_rows[$((target_idx - 1))]}"
+        local t_idx t_tag t_host t_port t_user t_pass t_auth t_role
+        IFS='|' read -r t_idx t_tag t_host t_port t_user t_pass t_auth t_role <<< "$sel_row"
+        if [ "$m_choice" = "2" ]; then
+          echo "正在检测 [${t_tag}] (${t_host}:${t_port})..."
+          local p_out p_tcp="0" p_udp="0" p_ip="" p_udp_msg="" p_err=""
+          p_out=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+res = probe_sk5_proxy(os.environ["SK5_HOST"], os.environ["SK5_PORT"], os.environ.get("SK5_USER", ""), os.environ.get("SK5_PASS", ""))
+print("TCP_OK=" + ("1" if res["tcp_ok"] else "0"))
+print("UDP_OK=" + ("1" if res["udp_ok"] else "0"))
+print("EXIT_IP=" + res["exit_ip"])
+print("UDP_DETAIL=" + res["udp_detail"])
+print("ERROR=" + res["error"])
+PYEOF
+          } | SK5_HOST="$t_host" SK5_PORT="$t_port" SK5_USER="$t_user" SK5_PASS="$t_pass" python3 - 2>/dev/null || true)
+          while IFS= read -r line; do
+            case "$line" in
+              TCP_OK=*) p_tcp="${line#TCP_OK=}" ;;
+              UDP_OK=*) p_udp="${line#UDP_OK=}" ;;
+              EXIT_IP=*) p_ip="${line#EXIT_IP=}" ;;
+              UDP_DETAIL=*) p_udp_msg="${line#UDP_DETAIL=}" ;;
+              ERROR=*) p_err="${line#ERROR=}" ;;
+            esac
+          done <<< "$p_out"
+          if [ "$p_tcp" = "1" ]; then
+            echo -e "\033[0;32m✓ TCP 与认证通过\033[0m"
+            [ -n "$p_ip" ] && echo -e "✓ 落地出口 IP：\033[0;32m${p_ip}\033[0m" || echo "⚠ 未获取到落地出口 IP"
+            [ "$p_udp" = "1" ] && echo -e "\033[0;32m✓ UDP 检测：${p_udp_msg}\033[0m" || echo -e "\033[1;33m⚠ UDP 检测：${p_udp_msg}\033[0m"
+          else
+            echo -e "\033[0;31m✗ 检测失败：${p_err:-连接超时或认证失败}\033[0m"
+          fi
+        elif [ "$m_choice" = "3" ]; then
+          echo "正在修改 [${t_tag}] 的生效策略："
+          echo "1) 设为默认全局出站"
+          echo "2) 绑定指定入站节点走此 sk5（严格防泄漏隔离，不影响其他入站）"
+          local bind_mode
+          read -rp "请输入选项[1/2]（默认2）: " bind_mode
+          if [ -z "$bind_mode" ]; then
+            bind_mode="2"
+          fi
+          local sel_inb="" udp_m="block_quic"
+          if [ "$bind_mode" = "2" ]; then
+            if [ "${#inb_rows[@]}" -eq 0 ]; then
+              echo "错误：当前没有任何入站节点。"
+              continue
+            fi
+            echo "当前入站节点列表："
+            for irow in "${inb_rows[@]}"; do
+              IFS='|' read -r i_idx i_tag i_remark i_proto i_port <<< "$irow"
+              echo "${i_idx}) [${i_tag}] ${i_remark} (${i_proto}:${i_port})"
+            done
+            if [ "${#inb_rows[@]}" -eq 1 ]; then
+              read -rp "请输入要绑定的节点编号（回车默认1）: " sel_inb
+              [ -z "$sel_inb" ] && sel_inb="1"
+            else
+              read -rp "请输入要绑定的节点编号（多选用逗号分隔，例如 1,2）: " sel_inb
+            fi
+            sel_inb=$(echo "$sel_inb" | tr -d '[:space:]')
+            if [ -z "$sel_inb" ]; then
+              echo "错误：未选择任何入站节点。"
+              continue
+            fi
+            if ! select_udp_mode_prompt "0"; then
+              continue
+            fi
+            udp_m="$SELECTED_UDP_MODE"
+          elif [ "$bind_mode" != "1" ]; then
+            echo "错误：无效选项。"
+            continue
+          fi
+          local mod_res
+          if mod_res=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+client = PanelClient(os.environ["PANEL_BASE_URL"], os.environ["COOKIE_FILE"])
+client.fetch_csrf()
+xs, outbound_test_url, api_prefix = client.get_xray_setting()
+target_tag = os.environ["TARGET_TAG"]
+bind_mode = os.environ["BIND_MODE"]
+outbounds = xs.get("outbounds") if isinstance(xs.get("outbounds"), list) else []
+if bind_mode == "1":
+    for idx, ob in enumerate(outbounds):
+        if isinstance(ob, dict) and ob.get("tag") == target_tag:
+            outbounds.insert(0, outbounds.pop(idx))
+            break
+    xs["outbounds"] = outbounds
+    routing = xs.get("routing") if isinstance(xs.get("routing"), dict) else {"domainStrategy": "AsIs", "rules": []}
+    if routing.get("domainStrategy") == "IPOnDemand":
+        routing["domainStrategy"] = "IPIfNonMatch"
+    rules = routing.get("rules") if isinstance(routing.get("rules"), list) else []
+    filter_keys = {"domain", "domains", "ip", "port", "sourcePort", "source", "user", "inboundTag", "protocol", "attrs"}
+    for rule in rules:
+        if isinstance(rule, dict) and rule.get("outboundTag") == "direct" and not any(k in rule and rule[k] for k in filter_keys):
+            rule["outboundTag"] = target_tag
+    routing["rules"] = rules
+    xs["routing"] = routing
+    print("MSG=已设为默认全局出站")
+else:
+    _restore_direct_default(xs, target_tag)
+    inb_res = client.request_json("panel/api/inbounds/list")
+    inbounds = inb_res.get("obj") or []
+    selected_parts = [p.strip() for p in os.environ.get("SELECTED_INB", "").split(",") if p.strip()]
+    bound_tags, unbound_labels = ensure_bound_inbounds_ready(client, inbounds, selected_parts)
+    if not bound_tags:
+        raise RuntimeError("所选入站节点编号无效")
+    routing = xs.get("routing") if isinstance(xs.get("routing"), dict) else {"domainStrategy": "AsIs", "rules": []}
+    unbind_sk5_rules(routing, target_tag)
+    routing, _ = apply_bound_sk5_rules(routing, bound_tags, target_tag, os.environ.get("UDP_MODE", "block_quic"))
+    xs["routing"] = routing
+    msg = "已绑定入站(" + ",".join(bound_tags) + ")"
+    if unbound_labels:
+        msg += "，未受影响入站(" + ",".join(unbound_labels) + ")"
+    print("MSG=" + msg)
+client.update_xray_setting(xs, outbound_test_url, api_prefix)
+PYEOF
+          } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" TARGET_TAG="$t_tag" BIND_MODE="$bind_mode" SELECTED_INB="$sel_inb" UDP_MODE="$udp_m" python3 - 2>&1); then
+            echo -e "\033[0;32m✓ 修改成功：${mod_res#MSG=}\033[0m"
+          else
+            echo "错误：修改绑定策略失败：$mod_res"
+          fi
+        elif [ "$m_choice" = "4" ]; then
+          local unbind_res
+          if unbind_res=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+client = PanelClient(os.environ["PANEL_BASE_URL"], os.environ["COOKIE_FILE"])
+client.fetch_csrf()
+xs, outbound_test_url, api_prefix = client.get_xray_setting()
+target_tag = os.environ["TARGET_TAG"]
+_restore_direct_default(xs, target_tag)
+if isinstance(xs.get("routing"), dict):
+    unbind_sk5_rules(xs["routing"], target_tag)
+client.update_xray_setting(xs, outbound_test_url, api_prefix)
+print("OK")
+PYEOF
+          } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" TARGET_TAG="$t_tag" python3 - 2>&1); then
+            echo -e "\033[0;32m✓ 已解绑 [${t_tag}] 的路由隔离规则（出站配置仍保留，未影响其他入站）\033[0m"
+          else
+            echo "错误：解绑失败：$unbind_res"
+          fi
+        elif [ "$m_choice" = "5" ]; then
+          local confirm_del
+          read -rp "确认删除 sk5 出站 [${t_tag}] (${t_host}:${t_port}) 并清理关联路由规则？[y/N]: " confirm_del
+          case "$confirm_del" in
+            y|Y)
+              local del_res
+              if del_res=$({ printf '%s\n' "$PY_HTTP_LIB"; cat << 'PYEOF'
+client = PanelClient(os.environ["PANEL_BASE_URL"], os.environ["COOKIE_FILE"])
+client.fetch_csrf()
+xs, outbound_test_url, api_prefix = client.get_xray_setting()
+delete_sk5_outbound(xs, os.environ["TARGET_TAG"])
+client.update_xray_setting(xs, outbound_test_url, api_prefix)
+print("OK")
+PYEOF
+              } | PANEL_BASE_URL="$PANEL_BASE_URL" COOKIE_FILE="$cookie_file" TARGET_TAG="$t_tag" python3 - 2>&1); then
+                echo -e "\033[0;32m✓ 已删除 sk5 出站 [${t_tag}] 并清理其关联规则\033[0m"
+              else
+                echo "错误：删除失败：$del_res"
+              fi
+              ;;
+            *) echo "已取消删除。" ;;
+          esac
+        fi
+        ;;
+      6) continue ;;
+      0)
+        rm -f "$cookie_file"
+        echo "已退出 sk5 出站管理"
+        return 0
+        ;;
+      *) echo "无效选项" ;;
+    esac
+  done
+}
 uninstall_panel() {
   echo "==== 卸载 3x-ui 面板并清理所有数据 ===="
   local xui_cmd=""
@@ -1743,13 +2191,15 @@ echo "1) 安装面板"
 echo "2) 卸载面板"
 echo "3) 重置账号密码"
 echo "4) 添加 SOCKS5(sk5) 出站"
+echo "5) SOCKS5(sk5) 出站管理"
 echo "0) 退出"
-read -rp "请输入选项[1/2/3/4/0]: " choice
+read -rp "请输入选项[1/2/3/4/5/0]: " choice
 case "$choice" in
   1) install_panel ;;
   2) uninstall_panel ;;
   3) reset_account ;;
   4) add_sk5_outbound ;;
+  5) manage_sk5_outbounds ;;
   0) echo "已退出"; exit 0 ;;
   *) echo "无效选项"; exit 1 ;;
 esac
