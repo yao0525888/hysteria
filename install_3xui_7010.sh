@@ -797,7 +797,7 @@ def derive_public_key(private_key):
         out = subprocess.check_output([xray_bin, "x25519", "-i", private_key], stderr=subprocess.STDOUT, text=True, timeout=10)
     except Exception:
         return ""
-    match = re.search(r"(?:Public\s*key|PublicKey|Password)\s*:\s*(\S+)", out, re.IGNORECASE)
+    match = re.search(r"(?:Public\s*key|PublicKey|Password)\b[^:\n]*:\s*(\S+)", out, re.IGNORECASE)
     return match.group(1).strip() if match else ""
 def random_sub_id():
     alphabet = string.ascii_lowercase + string.digits
